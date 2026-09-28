@@ -79,8 +79,7 @@ def test(datasets):
 @click.option("--midi/--no-midi", default=True)
 @click.option("--hand_tracking/--no-hand_tracking", default=False)
 @click.option("--preprocess/--no-preprocess", default=False)
-@click.option("--save/--no-save", default=False)
-def main(satellite, contour, stats, midi, hand_tracking, preprocess, save, args=None):
+def main(satellite, contour, stats, midi, hand_tracking, preprocess, args=None):
     """Console script for vcl."""
     with open(Path(__file__).parent / "input.json") as f:
         input_dict = json.load(f)
@@ -96,18 +95,14 @@ def main(satellite, contour, stats, midi, hand_tracking, preprocess, save, args=
     if preprocess:
         input_file = Path(__file__).parent / "input.json"
         datasets = vcl.preprocess.preprocess(input_file=input_file)
-        if save:
-            # np.save(
-            #     data_dir / "preprocessed-data.npy",
-            #     datasets,
-            #     allow_pickle=True,
-            # )
-            with open(data_dir / "preprocessed-data.npy", "wb") as f:
-                pickle.dump(datasets, f, protocol=4)
-    # else:
-    #     datasets = vcl.load_data.load_preprocessed()
+        with open(data_dir / "preprocessed-data.npy", "wb") as f:
+            pickle.dump(datasets, f, protocol=4)
 
     datasets = data_dir / "preprocessed-data.npy"
+    if not datasets.exists():
+        raise FileNotFoundError(
+            f"Preprocessed data not found at {datasets}, please run with 'vcl --preprocess' to generate it."
+        )
 
     # with concurrent.futures.ProcessPoolExecutor() as executor:
     #     task = executor.submit(test, datasets)

@@ -15,9 +15,6 @@ import pygame
 import zmq
 from matplotlib.colors import LinearSegmentedColormap, ListedColormap, to_rgb
 
-import vcl.preprocess
-
-# from vcl.windows import DisplayMap, DisplaySlice
 from vcl.windows import DisplayMap, DisplaySlice, StatsWindow
 from vcl.utils import hand_tracking
 from vcl.load_data import load_preprocessed
@@ -107,8 +104,8 @@ def make_listen_sockets():
     return sockets
 
 
-def displaymap(datasets):
-    datasets = load_preprocessed()
+def displaymap(data_path):
+    datasets = load_preprocessed(data_path=data_path)
     sockets = make_listen_sockets()
     poller = sockets["poller"]
 
@@ -165,6 +162,12 @@ def displaymap(datasets):
         "owf_2030": {"type": "RGB", "text": ""},
         "owf_2040": {"type": "RGB", "text": ""},
         "owf_all": {"type": "RGB", "text": ""},
+        "iww-intensity": {"type": "RGB", "text": ""},
+        "cargo_density": {"type": "RGB", "text": "Cargo density"},
+        "dredging_density": {"type": "RGB", "text": "Dredging density"},
+        "fishing_density": {"type": "RGB", "text": "Fishing density"},
+        "passenger_density": {"type": "RGB", "text": "Passenger density"},
+        "tanker_density": {"type": "RGB", "text": "Tanker density"},
     }
 
     socket = sockets["maps"]
@@ -228,8 +231,8 @@ def displaymap(datasets):
         display.draw_layers()
 
 
-def displaystats(datasets):
-    datasets = load_preprocessed()
+def displaystats(data_path):
+    datasets = load_preprocessed(data_path=data_path)
     sockets = make_listen_sockets()
     poller = sockets["poller"]
 
@@ -265,8 +268,8 @@ def displaystats(datasets):
         plt.pause(0.01)
 
 
-def displayslice(datasets):
-    datasets = load_preprocessed()
+def displayslice(data_path):
+    datasets = load_preprocessed(data_path=data_path)
     sockets = make_listen_sockets()
     poller = sockets["poller"]
     socket_slice = sockets["slice"]
@@ -344,17 +347,34 @@ def keyboard_publisher():
     )
     fishing = collections.deque(["fishery", "fishing_catch_species", "fishery_catch"])
     windfarms = collections.deque(["owf_2030", "owf_2040", "owf_all"])
+    densities = collections.deque(
+        [
+            "vessel-traffic",
+            "cargo_density",
+            "dredging_density",
+            "fishing_density",
+            "passenger_density",
+            "tanker_density",
+        ]
+    )
 
     collection_type_mapping_1 = {layer: "nature_track" for layer in nature_track}
     collection_type_mapping_2 = {layer: "fishing" for layer in fishing}
     collection_type_mapping_3 = {layer: "owf" for layer in windfarms}
+    collection_type_mapping_4 = {layer: "densities" for layer in densities}
     collection_type_mapping = (
         collection_type_mapping_1
         | collection_type_mapping_2
         | collection_type_mapping_3
+        | collection_type_mapping_4
     )
 
-    cycles = {"nature_track": nature_track, "fishing": fishing, "owf": windfarms}
+    cycles = {
+        "nature_track": nature_track,
+        "fishing": fishing,
+        "owf": windfarms,
+        "densities": densities,
+    }
 
     def cycle_collection(cycle):
         global current_layer, current_overlays
@@ -456,13 +476,15 @@ def keyboard_publisher():
                 elif event.key == pygame.K_6:
                     change_layer(f"{nature_track[0]},layer")
                 elif event.key == pygame.K_7:
-                    change_layer("vessel-traffic,layer")
+                    change_layer(f"{densities[0]},layer")
                 elif event.key == pygame.K_8:
                     change_layer("eez,overlay")
                 elif event.key == pygame.K_9:
                     change_layer("ospar,overlay")
                 elif event.key == pygame.K_0:
                     change_layer("multi_use,layer")
+                elif event.key == pygame.K_g:
+                    change_layer("iww-intensity,overlay")
                 elif event.key == pygame.K_a:
                     change_layer("animation,layer")
                 elif event.key == pygame.K_q:
@@ -583,8 +605,8 @@ def main():
     return 0
 
 
-def midi_board(datasets):
-    datasets = load_preprocessed()
+def midi_board(data_path):
+    datasets = load_preprocessed(data_path=data_path)
     # import ipdb
 
     # ipdb.set_trace()
@@ -794,8 +816,8 @@ def midi_board(datasets):
                 continue
 
 
-def hand_tracker(datasets):
-    datasets = load_preprocessed()
+def hand_tracker(data_path):
+    datasets = load_preprocessed(data_path=data_path)
     context = zmq.Context()
     socket = context.socket(zmq.PUB)
     socket.setsockopt(zmq.CONFLATE, 1)

@@ -1,11 +1,9 @@
 from pathlib import Path
+from typing import Union
 
 import geopandas as gpd
-import matplotlib.image as mpimg
 import numpy as np
 import rasterio
-import rioxarray as rxr
-import xarray as xr
 
 
 def load():
@@ -34,7 +32,6 @@ def load():
     return common_datasets, unique_datasets
 
 
-def load_preprocessed():
-    data_dir = Path("~/data/vcl/gnsbi").expanduser()
-    datasets = np.load(data_dir / "preprocessed-data.npy", allow_pickle=True)
+def load_preprocessed(data_path: Union[str, Path]):
+    datasets = np.load(data_path, allow_pickle=True)
     return datasets
