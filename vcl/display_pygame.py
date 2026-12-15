@@ -602,6 +602,7 @@ def museum_button_publisher(inactivity_timeout=120.0):
         "v": "wadgrid_2003,layer",
         "b": "wadgrid_2009,layer",
         "n": "wadgrid_2015,layer",
+        "-": "None,layer",
     }
 
     last_press_times = {}
