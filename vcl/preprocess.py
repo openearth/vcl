@@ -245,11 +245,13 @@ def preprocess_common(
 
     logger.info("Preprocessing panels...")
     preprocessed["panels"] = {}
-    panel_paths = (base_path / datasets["panels"]["directory"]).glob("*.png")
-    pbar = tqdm(list(panel_paths), unit="layer")
-    for layer in pbar:
-        pbar.set_description(f"Processing: {layer}")
-        preprocessed["panels"][layer.stem] = layer
+    directory_exists = datasets["panels"].get("directory") is not None
+    if directory_exists:
+        panel_paths = (base_path / datasets["panels"]["directory"]).glob("*.png")
+        pbar = tqdm(list(panel_paths), unit="layer")
+        for layer in pbar:
+            pbar.set_description(f"Processing: {layer}")
+            preprocessed["panels"][layer.stem] = layer
 
     logger.info("Preprocessing animations...")
     pbar = tqdm(datasets["animations"], unit="layer")

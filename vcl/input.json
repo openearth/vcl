@@ -1,37 +1,23 @@
 {
-    "basepath": "/Users/hemert/data/vcl/terschelling_museum/",
+    "basepath": "/Users/hemert/data/vcl/wadden/",
     "crs": "EPSG:28992",
     "common": {
-        "basemap": "ahn-photo-filled.tif",
-        "bathymetry": "originele_bodem.tif",
-        "extent": "bounding_box.shp",
+        "basemap": "basemap.tif",
+        "bathymetry": "merged-dtm-max-v7.tif",
+        "extent": "extent-1-to-2-rotation.gpkg",
         "layers": {
-            "salt_concentration": "salt_concentration.tif",
-            "gvg": "gvg_2023_clipped.tif",
-            "gvg_difference": "gvg_2100_difference_clipped.tif",
-            "grensvlak": "grensvlak_clipped.tif",
-            "land_use": "land_use_clipped.tif"
+            "coastal_zone": "layers/coastal_zone.png",
+            "demersal_fish_areas": "layers/demersal_fish_areas.png",
+            "demersal_fish_catch": "layers/demersal_fish_catch.png",
+            "ecotope_litoral_zones": "layers/ecotope_litoral_zones.png",
+            "eelgrass_presence": "layers/eelgrass_presence.png"
         },
-        "animations": {
-            "satellite": "landsat_annual/"
-        },
+        "animations": {},
         "interactivity": {},
         "stats": {},
-        "panels": {
-            "directory": "cbars"
-        },
-        "particles": {
-            "current": "wadsea_small.nc"
-        },
-        "sound": {
-            "basemap": "sounds/low-tide.mp3",
-            "bathymetry": "sounds/low-tide.mp3",
-            "salt_concentration": "sounds/low-tide.mp3",
-            "gvg": "sounds/low-tide.mp3",
-            "gvg_difference": "sounds/low-tide.mp3",
-            "grensvlak": "sounds/low-tide.mp3",
-            "land_use": "sounds/low-tide.mp3"
-        },
+        "panels": {},
+        "particles": {},
+        "sound": {},
         "extra_info": {}
     }
 }

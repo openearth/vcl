@@ -2,7 +2,7 @@
 Virtual Climate Lab
 ===================
 
-Virtual Climate Lab: An interactive visualization system for exploring geospatial environments with basemap and bathymetry data.
+Virtual Climate Lab (VCL) is an interactive table for discussing the future of your environment. It displays geospatial data (basemap and bathymetry, plus optional custom layers) and lets groups explore it together using MIDI controllers, keyboard, hand tracking, and physical markers.
 
 * Free software: GNU General Public License v3
 

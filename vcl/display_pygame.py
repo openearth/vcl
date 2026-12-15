@@ -1,1267 +1,1533 @@
-# -*- coding: utf-8 -*-
+"""Pygame-based visualization and control module for VCL (Virtual Climate Lab).
 
-"""
-Created on Tue Apr 16 13:31 2019
-@author: L.K. Leunge
+This module provides the main display interface for the VCL system using Pygame and
+ZeroMQ for inter-process communication. It manages multiple visualization windows,
+handles user input from keyboards and MIDI controllers, and coordinates real-time
+data updates across different display components.
+
+Key Components:
+    - DisplayMap: Main map visualization showing geospatial layers
+    - DisplaySlice: Cross-section/slice visualization
+    - StatsWindow: Statistics and information panels
+    - Hand tracking: MediaPipe-based gesture control
+    - UID detection: AprilTag/QR code/ArUco marker detection for interactivity
+
+Communication:
+    The module uses ZeroMQ publish-subscribe pattern across multiple ports:
+    - 5556: Keyboard/MIDI commands (maps, year changes)
+    - 5557: Hand tracking coordinates
+    - 5558: UID detection results
 """
 
-from matplotlib.ticker import FuncFormatter
-from openpyxl import load_workbook
-from openpyxl.styles import Font
+import collections
+import concurrent.futures
+import logging
+import os
+import sys
+import threading
+import traceback
+import time
 from pathlib import Path
-from statistics import mean
-import matplotlib.pyplot as plt
+import geopandas as gpd
 import numpy as np
-import pandas as pd
-import numpy_financial as npf
 
-
-# Formulas in section3.2 and 3.3
-def calculate_sailing_costs(
-    df, price_conversion, price_elasticities, reference_year, t
-):
-    variable_costs_sailing = []
-
-    for i in t:
-        # Collect data per year and normalize with respect to the reference year (#section3.2 - formulas to calculate 'Jaarlijkse totale kosten' en 'Jaarlijkse totale kosten per ton').
-        aux_delta = df[(df["Jaartal"] == i)].iloc[:, [0, 1, 2]]
-        aux_delta["Totale Vaarkosten [EUR (2017)]"] = (
-            df[(df["Jaartal"] == i)].iloc[:, [0, 7]].drop("Jaartal", axis=1)
-            - df[(df["Jaartal"] == reference_year)]
-            .iloc[:, [0, 7]]
-            .set_index(aux_delta.index)
-            .drop("Jaartal", axis=1)
-        ) * price_conversion["2014_to_2017"]
-
-        # Sort the collected data into the categories: bulk and container.
-        delta = (
-            aux_delta.iloc[10:, :]
-            .groupby(["NSTR"])["Totale Vaarkosten [EUR (2017)]"]
-            .sum()
-            .reset_index()
-        )
-
-        delta["Kosten/ton [EUR (2014)]"] = pd.Series(
-            list(
-                df[
-                    (df["Jaartal"] == i)
-                    & (
-                        (df["Type Vracht"] == "Droge bulk")
-                        | (df["Type Vracht"] == "Natte bulk")
-                        | (df["Type Vracht"] == "Overig")
-                    )
-                ]
-                .groupby(["NSTR"])["Totale Vaarkosten"]
-                .sum()
-                / df[
-                    (df["Jaartal"] == i)
-                    & (
-                        (df["Type Vracht"] == "Droge bulk")
-                        | (df["Type Vracht"] == "Natte bulk")
-                        | (df["Type Vracht"] == "Overig")
-                    )
-                ]
-                .groupby(["NSTR"])["Totale Vracht"]
-                .sum()
-            ),
-            index=delta.index,
-        )
-
-        delta["Kosten/ton Referentie Jaar [EUR (2014)]"] = pd.Series(
-            list(
-                df[
-                    (df["Jaartal"] == reference_year)
-                    & (
-                        (df["Type Vracht"] == "Droge bulk")
-                        | (df["Type Vracht"] == "Natte bulk")
-                        | (df["Type Vracht"] == "Overig")
-                    )
-                ]
-                .groupby(["NSTR"])["Totale Vaarkosten"]
-                .sum()
-                / df[
-                    (df["Jaartal"] == reference_year)
-                    & (
-                        (df["Type Vracht"] == "Droge bulk")
-                        | (df["Type Vracht"] == "Natte bulk")
-                        | (df["Type Vracht"] == "Overig")
-                    )
-                ]
-                .groupby(["NSTR"])["Totale Vracht"]
-                .sum()
-            ),
-            index=delta.index,
-        )
-
-        delta.insert(loc=0, column="Type Vracht", value="Bulk")
-
-        container_row = pd.DataFrame(
-            [
-                [
-                    "Container",
-                    "All",
-                    aux_delta.iloc[:10, :]["Totale Vaarkosten [EUR (2017)]"].sum(),
-                    (
-                        df[(df["Jaartal"] == i) & (df["Type Vracht"] == "Container")][
-                            "Totale Vaarkosten"
-                        ].sum()
-                        / df[(df["Jaartal"] == i) & (df["Type Vracht"] == "Container")][
-                            "Totale Vracht"
-                        ].sum()
-                    ),
-                    (
-                        df[
-                            (df["Jaartal"] == reference_year)
-                            & (df["Type Vracht"] == "Container")
-                        ]["Totale Vaarkosten"].sum()
-                        / df[
-                            (df["Jaartal"] == reference_year)
-                            & (df["Type Vracht"] == "Container")
-                        ]["Totale Vracht"].sum()
-                    ),
-                ]
-            ],
-            columns=delta.columns,
-        )
-
-        delta = pd.concat([delta, container_row], ignore_index=True)
-        delta[
-            ["Kosten/ton [EUR (2014)]", "Kosten/ton Referentie Jaar [EUR (2014)]"]
-        ] = delta[
-            ["Kosten/ton [EUR (2014)]", "Kosten/ton Referentie Jaar [EUR (2014)]"]
-        ].replace(
-            np.inf, 0
-        )
-
-        # Calculate the relative price increase and the associated decrease in demand according to the price elasticity (#section3.2 - formula to calculate 'Vraagafname').
-        delta["Relatieve Prijsstijging"] = (
-            (
-                delta["Kosten/ton [EUR (2014)]"]
-                / delta["Kosten/ton Referentie Jaar [EUR (2014)]"]
-            )
-            - 1
-        ).fillna(0)
-        delta["Vraagafname"] = delta["Relatieve Prijsstijging"] * pd.Series(
-            price_elasticities
-        ).reset_index(drop=True)
-        delta["Vraagafname"] = np.where(
-            delta["Vraagafname"] < -0.5, -0.5, delta["Vraagafname"]
-        )
-
-        # Calculate the decrease of the sailing costs of the decrease in demand, assuming a proportional relation with the decrease in demand (#section3.2 - formula to calculate 'Kostenvermindering').
-        delta["Kostenvermindering [EUR (2017)]"] = (
-            delta["Totale Vaarkosten [EUR (2017)]"] * delta["Vraagafname"]
-        )
-        delta["Gecorrigeerde Vaarkosten [EUR (2017)]"] = (
-            delta["Totale Vaarkosten [EUR (2017)]"]
-            + delta["Totale Vaarkosten [EUR (2017)]"] * delta["Vraagafname"]
-        )
-
-        # Calculate consumer surplus effect of the decrease in demand (#section3.2 - formula to calculate 'Effect consumentensurplus').
-        delta["Effect Consumentensurplus [EUR (2017)]"] = (
-            delta["Totale Vaarkosten [EUR (2017)]"] * delta["Vraagafname"] * 0.5
-        )
-
-        # Calculate welfare effect (#section3.3 - formula to calculate 'Totale jaarlijkse vaarkosten').
-        delta["Uiteindelijke Vaarkosten [EUR (2017)]"] = (
-            delta["Totale Vaarkosten [EUR (2017)]"]
-            + delta["Kostenvermindering [EUR (2017)]"]
-            - delta["Effect Consumentensurplus [EUR (2017)]"]
-        )
-        variable_costs_sailing.append(
-            [
-                list(
-                    delta.groupby(["Type Vracht"])[
-                        "Gecorrigeerde Vaarkosten [EUR (2017)]"
-                    ]
-                    .sum()
-                    .values
-                ),
-                list(
-                    delta.groupby(["Type Vracht"])[
-                        "Effect Consumentensurplus [EUR (2017)]"
-                    ]
-                    .sum()
-                    .values
-                ),
-                list(
-                    delta.groupby(["Type Vracht"])[
-                        "Uiteindelijke Vaarkosten [EUR (2017)]"
-                    ]
-                    .sum()
-                    .values
-                ),
-                [
-                    delta["Uiteindelijke Vaarkosten [EUR (2017)]"].sum(),
-                    delta["Uiteindelijke Vaarkosten [EUR (2017)]"].sum(),
-                ],
-            ]
-        )
-
-    return variable_costs_sailing
-
-
-# Formulas in section 4.2 and 4.3
-def calculate_remaining_freight(
-    df,
-    storage_costs,
-    sailing_costs,
-    price_conversion,
-    modal_shift_road,
-    modal_shift_train,
-    tonkm_costs,
-    reference_year,
-    t,
-):
-    variable_costs_storage_and_sailing = []
-    variable_costs_modal_shift = []
-
-    for i in t:
-        # Collect data per year and normalize with Respect to the reference year.
-        aux_delta = df.loc[(df["Jaartal"] == i), df.columns[:3]]
-        aux_delta[
-            ["Achtergebleven Vracht [Ton]", "Achtergebleven Vracht Na 3 Dagen [Ton]"]
-        ] = df[(df["Jaartal"] == i)].iloc[:, 12:14] - df[
-            (df["Jaartal"] == reference_year)
-        ].iloc[
-            :, 12:14
-        ].set_index(
-            aux_delta.index
-        )
-
-        # Sort the collected data into the categories: bulk and container (#section4.2 - formula to calculate 'Jaarlijkse achtergebleven vracht' and 'Jaarlijkse achtergebleven vracht na 3 dagen').
-        delta = (
-            aux_delta.iloc[10:-1, :]
-            .groupby(["NSTR"])[
-                [
-                    "Achtergebleven Vracht [Ton]",
-                    "Achtergebleven Vracht Na 3 Dagen [Ton]",
-                ]
-            ]
-            .sum()
-            .reset_index()
-        )
-        delta["Gemiddelde Tonkm/ton"] = pd.Series(
-            list(
-                df[
-                    (df["Jaartal"] == i)
-                    & (
-                        (df["Type Vracht"] == "Droge bulk")
-                        | (df["Type Vracht"] == "Natte bulk")
-                        | (df["Type Vracht"] == "Overig")
-                    )
-                ]
-                .groupby(["NSTR"])["Gemiddelde Tonkm/ton"]
-                .mean()[:-1]
-            ),
-            index=delta.index,
-        )
-        delta.insert(loc=0, column="Type Vracht", value="Bulk")
-        container_row = pd.DataFrame(
-            [
-                [
-                    "Container",
-                    "All",
-                    aux_delta.iloc[:10, :]["Achtergebleven Vracht [Ton]"].sum(),
-                    aux_delta.iloc[:10, :][
-                        "Achtergebleven Vracht Na 3 Dagen [Ton]"
-                    ].sum(),
-                    df[(df["Jaartal"] == i) & (df["Type Vracht"] == "Container")][
-                        "Gemiddelde Tonkm/ton"
-                    ].mean(),
-                ]
-            ],
-            columns=delta.columns,
-        )
-
-        delta = pd.concat([delta, container_row], ignore_index=True)
-
-        # Calculate the variable storage and sailing costs of the freight that has not been transported after 3 days with respect to the reference year (#section4.2 - formula to calculate 'Tijdelijk opgeslagen vracht').
-        delta["Opgeslagen Vracht [Ton]"] = (
-            delta["Achtergebleven Vracht [Ton]"]
-            - delta["Achtergebleven Vracht Na 3 Dagen [Ton]"]
-        )
-        delta["Variabele Opslagkosten [EUR (2017)]"] = np.where(
-            delta["Type Vracht"] == "Bulk",
-            delta["Opgeslagen Vracht [Ton]"] * storage_costs["bulk"],
-            delta["Opgeslagen Vracht [Ton]"] * storage_costs["container"],
-        )
-        delta["Variabele Vaarkosten [EUR (2017)]"] = (
-            delta["Opgeslagen Vracht [Ton]"]
-            * pd.Series(sailing_costs).reset_index(drop=True)
-            * price_conversion["2014_to_2017"]
-        )
-
-        # Calculate the model shift of the freight that has not been transported within 3 days (#section4.2 - formula to calculate 'Modal Shift).
-        delta["Modal Shift Weg [Ton]"] = delta[
-            "Achtergebleven Vracht Na 3 Dagen [Ton]"
-        ] * pd.Series(modal_shift_road).reset_index(
-            drop=True
-        )  # Ecorys excludes accidentally container freight.
-        delta["Modal Shift Weg [Tonkm]"] = (
-            delta["Modal Shift Weg [Ton]"] * delta["Gemiddelde Tonkm/ton"]
-        )  # Ecorys excludes accidentally container freight.
-        delta["Modal Shift Spoor [Ton]"] = delta[
-            "Achtergebleven Vracht Na 3 Dagen [Ton]"
-        ] * pd.Series(modal_shift_train).reset_index(drop=True)
-        delta["Modal Shift Spoor [Tonkm]"] = (
-            delta["Modal Shift Spoor [Ton]"] * delta["Gemiddelde Tonkm/ton"]
-        )
-
-        # Calculate the costs the model shift of the freight that has been transported within 3 days (#section4.2 - formula to calculate 'Modal shift kosten).
-        costs_road_bulk = np.where(
-            delta["Type Vracht"] == "Bulk",
-            delta["Modal Shift Weg [Tonkm]"] * tonkm_costs["bulk_road"],
-            0,
-        ).sum()
-        costs_road_container = np.where(
-            delta["Type Vracht"] == "Container",
-            delta["Modal Shift Weg [Tonkm]"] * tonkm_costs["container_road"],
-            0,
-        ).sum()
-        costs_train_bulk = np.where(
-            delta["Type Vracht"] == "Bulk",
-            delta["Modal Shift Spoor [Tonkm]"] * tonkm_costs["bulk_train"],
-            0,
-        ).sum()
-        costs_train_container = np.where(
-            delta["Type Vracht"] == "Container",
-            delta["Modal Shift Spoor [Tonkm]"] * tonkm_costs["container_train"],
-            0,
-        ).sum()
-
-        # Calculate variable costs storage + sailing and modal shift (#section4.3 - formula to calculate 'Totale jaarlijkse extra transportkosten').
-        delta["Totale Kosten Tijdelijke Opslag"] = (
-            delta["Variabele Opslagkosten [EUR (2017)]"]
-            + delta["Variabele Vaarkosten [EUR (2017)]"]
-        )
-        variable_costs_storage_and_sailing.append(
-            [
-                list(
-                    delta.groupby(["Type Vracht"])["Totale Kosten Tijdelijke Opslag"]
-                    .sum()
-                    .values
-                ),
-                [
-                    delta["Totale Kosten Tijdelijke Opslag"].sum(),
-                    delta["Totale Kosten Tijdelijke Opslag"].sum(),
-                ],
-            ]
-        )
-        variable_costs_modal_shift.append(
-            [
-                costs_road_bulk,
-                costs_road_container,
-                costs_train_bulk,
-                costs_train_container,
-                costs_road_bulk + costs_road_container,
-                costs_train_bulk + costs_train_container,
-                costs_road_bulk
-                + costs_road_container
-                + costs_train_bulk
-                + costs_train_container,
-            ]
-        )
-
-    return variable_costs_storage_and_sailing, variable_costs_modal_shift
-
-
-# Formulas in section5.2 'Dagelijkse totale vracht' and 'MA'
-def calculate_increase_storage_capacity(
-    input_path, scenario_ref, scenario_i, years, reference_year
-):
-    # Open reference scenario and scenario worksheets.
-    aux_df_ref = pd.read_pickle(Path(input_path, (scenario_ref + ".pkl"))).reset_index()
-    aux_df_ref.drop(
-        aux_df_ref.columns[[4, 6, 7, 8, 9, 10, 11, 12]], axis=1, inplace=True
-    )
-    aux_df_i = pd.read_pickle(Path(input_path, (scenario_i + ".pkl"))).reset_index()
-    aux_df_i.drop(aux_df_i.columns[[4, 6, 7, 8, 9, 10, 11, 12]], axis=1, inplace=True)
-
-    # Adjust column names.
-    aux_df_ref.columns = ["Jaar", "Datum", "Type Vracht", "NSTR", "Totale Vracht"]
-    aux_df_i.columns = ["Jaar", "Datum", "Type Vracht", "NSTR", "Totale Vracht"]
-
-    # Extract month and day from datum and reposition the DataFrame.
-    aux_df_ref.insert(
-        loc=1, column="Maand", value=pd.to_datetime(aux_df_ref["Datum"]).dt.month
-    )
-    aux_df_ref.insert(
-        loc=2, column="Dag", value=pd.to_datetime(aux_df_ref["Datum"]).dt.day
-    )
-    aux_df_ref.drop("Datum", axis=1, inplace=True)
-    aux_df_i.insert(
-        loc=1, column="Maand", value=pd.to_datetime(aux_df_i["Datum"]).dt.month
-    )
-    aux_df_i.insert(loc=2, column="Dag", value=pd.to_datetime(aux_df_i["Datum"]).dt.day)
-    aux_df_i.drop("Datum", axis=1, inplace=True)
-
-    yearly_data_ref = []
-    yearly_data_i = []
-
-    for i in years:
-        # Group the data per day into droge bulk, natte bulk and container.
-        aux_delta_ref = aux_df_ref[(aux_df_ref["Jaar"] == i)].iloc[:, 1:]
-        aux_delta_ref = (
-            aux_delta_ref.groupby(["Maand", "Dag", "Type Vracht"])["Totale Vracht"]
-            .sum()
-            .reset_index()
-        )
-        aux_delta_ref = aux_delta_ref.drop(
-            aux_delta_ref[(aux_delta_ref["Type Vracht"] == "Overig")].index
-        )
-        aux_delta_i = aux_df_i[(aux_df_i["Jaar"] == i)].iloc[:, 1:]
-        aux_delta_i = (
-            aux_delta_i.groupby(["Maand", "Dag", "Type Vracht"])["Totale Vracht"]
-            .sum()
-            .reset_index()
-        )
-        aux_delta_i = aux_delta_i.drop(
-            aux_delta_i[(aux_delta_i["Type Vracht"] == "Overig")].index
-        )
-        yearly_data_ref.append(aux_delta_ref)
-        yearly_data_i.append(aux_delta_i)
-
-    yearly_storage_capacity_data = {"Droge bulk": [], "Natte bulk": [], "Container": []}
-
-    for i in range(len(years)):
-        # Extract data associated to the reference year.
-        reference_year_ref = yearly_data_ref[years.index(reference_year)]
-        reference_year_i = yearly_data_i[years.index(reference_year)]
-
-        # Normalize the yearly data with respect to the reference year and calculate the difference between the reference scenario and the scenario.
-        delta = aux_delta_ref.iloc[:, :3]
-        delta["Delta"] = (
-            yearly_data_ref[i].iloc[:, -1] - reference_year_ref.iloc[:, -1]
-        ) - (yearly_data_i[i].iloc[:, -1] - reference_year_i.iloc[:, -1])
-
-        # For droge bulk, natte bulk and container.
-        for key in yearly_storage_capacity_data:
-            # Filter data.
-            df = delta[delta["Type Vracht"] == key].reset_index(drop=True)
-
-            # Calculate the cumulative freight with a moving window of 10, 20 and 30 days.
-            df["MW10"] = df["Delta"].rolling(10).sum().fillna(0)
-            df["MW20"] = df["Delta"].rolling(20).sum().fillna(0)
-            df["MW30"] = df["Delta"].rolling(30).sum().fillna(0)
-
-            # Store yearly data [daily max, 10 days max, 20 days max, 30 days max].
-            yearly_storage_capacity_data[key].append(
-                [
-                    df["Delta"].min(),
-                    df["MW10"].min(),
-                    df["MW20"].min(),
-                    df["MW30"].min(),
-                ]
-            )
-
-    # Determine for natte bulk, droge bulk and container the required increase in storage capacity for the Low, Average, and High scenarios.
-    increase_storage_capacity = {"Droge bulk": [], "Natte bulk": [], "Container": []}
-
-    # For droge bulk, natte bulk and container.
-    for key in increase_storage_capacity:
-        # Subtract reference year values.
-        delta_yearly_storage_capacity_data = np.array(yearly_storage_capacity_data[key])
-        delta_yearly_storage_capacity_data[
-            delta_yearly_storage_capacity_data > -0.001
-        ] = 0.0
-
-        # Low storage scenario.
-        increase_storage_capacity[key].append(
-            mean(sorted([i[1] for i in delta_yearly_storage_capacity_data])[:3])
-        )
-
-        # Average storage scenario.
-        increase_storage_capacity[key].append(
-            mean(sorted([i[-1] for i in delta_yearly_storage_capacity_data])[:3])
-        )
-
-        # High storage scenario.
-        increase_storage_capacity[key].append(
-            min([i[-1] for i in delta_yearly_storage_capacity_data])
-        )
-
-    return increase_storage_capacity, yearly_storage_capacity_data
-
-
-# Formulas in section5.2 and 5.3
-def calculate_increase_structural_costs(
-    df,
-    increase_storage_capacity,
-    t,
-    reference_year,
-    storage_share,
-    modal_shift_road,
-    modal_shift_train,
-    infrastructural_storage_costs,
-    road_transport_costs,
-    train_transport_costs,
-    storage_scenarios,
-):
-    # Determine for natte bulk, droge bulk and container the share of the freight that will be stored and transported by road and train.
-    share_stored_freight = {
-        "Droge bulk": 0,
-        "Natte bulk": 0,
-        "Container": storage_share["container"],
-    }
-    share_road_transport = {
-        "Droge bulk": 0,
-        "Natte bulk": 0,
-        "Container": (1 - storage_share["container"]) * modal_shift_road["Container"],
-    }
-    share_train_transport = {
-        "Droge bulk": 0,
-        "Natte bulk": 0,
-        "Container": (1 - storage_share["container"]) * modal_shift_train["Container"],
-    }
-
-    # For droge bulk, natte bulk and container.
-    for key in share_stored_freight:
-        if any([key == "Droge bulk", key == "Natte bulk"]):
-            yearly_data = []
-
-            for i in t:
-                # Collect data per year and normalize with respect to the reference year (#section5.2 - formulas to calculate 'Jaarlijkse achtergebleven vracht' en 'Gemiddelde jaarlijks achtergebleven vracht').
-                aux_delta = df[(df["Jaartal"] == i)].iloc[:, :3]
-                aux_delta[
-                    [
-                        "Achtergebleven Vracht [Ton]",
-                        "Achtergebleven Vracht Na 3 Dagen [Ton]",
-                    ]
-                ] = df[(df["Jaartal"] == i)].iloc[:, 12:14] - df[
-                    (df["Jaartal"] == reference_year)
-                ].iloc[
-                    :, 12:14
-                ].set_index(
-                    aux_delta.index
-                )
-
-                # Filter data.
-                aux_df = aux_delta[aux_delta["Type Vracht"] == key].reset_index(
-                    drop=True
-                )
-                yearly_data.append(
-                    aux_df["Achtergebleven Vracht [Ton]"].values.tolist()
-                )
-
-            # Calculate per sector the yearly average remaining freight.
-            yearly_average_remaining_freight = [
-                sum(i) / len(i) for i in zip(*yearly_data)
-            ]
-
-            # Calculate the share of freight that is being stored and transported by road and train (#section5.2 - formulas to calculate 'Aandeel opslagcapaciteit' en 'Aandeel transportcapaciteit').
-            share_stored_freight[key] = sum(
-                [
-                    i * j
-                    for i, j in zip(
-                        yearly_average_remaining_freight,
-                        [storage_share[k] for k in storage_share][:-1],
-                    )
-                ]
-            ) / sum(yearly_average_remaining_freight)
-            share_road_transport[key] = sum(
-                [
-                    i * (1 - j) * k
-                    for i, j, k in zip(
-                        yearly_average_remaining_freight,
-                        [storage_share[l] for l in storage_share][:-1],
-                        [modal_shift_road[l] for l in modal_shift_road][:-1],
-                    )
-                ]
-            ) / sum(yearly_average_remaining_freight)
-            share_train_transport[key] = sum(
-                [
-                    i * (1 - j) * k
-                    for i, j, k in zip(
-                        yearly_average_remaining_freight,
-                        [storage_share[l] for l in storage_share][:-1],
-                        [modal_shift_train[l] for l in modal_shift_train][:-1],
-                    )
-                ]
-            ) / sum(yearly_average_remaining_freight)
-
-    # Determine for natte bulk, droge bulk and container the costs associated to the increase in the storage and modal shift capacities.
-    costs_storage_capacity = {"Droge bulk": 0, "Natte bulk": 0, "Container": 0}
-    costs_road_capacity = {"Droge bulk": 0, "Natte bulk": 0, "Container": 0}
-    costs_train_capacity = {"Droge bulk": 0, "Natte bulk": 0, "Container": 0}
-
-    # section5.2 - formulas to calculate 'Kosten opslagcapaciteit' and 'Kosten transportcapaciteit'
-    for key in costs_storage_capacity:
-        costs_storage_capacity[key] = [
-            i * share_stored_freight[key] * infrastructural_storage_costs[key]
-            for i in increase_storage_capacity[key]
-        ]
-        costs_road_capacity[key] = [
-            i * share_road_transport[key] * road_transport_costs[key]
-            for i in increase_storage_capacity[key]
-        ]
-        costs_train_capacity[key] = [
-            i * share_train_transport[key] * train_transport_costs[key]
-            for i in increase_storage_capacity[key]
-        ]
-
-    # Determine the total costs associated to the increase in the storage and modal shift capacities fot the Low, Average and High scenarios (section5.3 - formula to calculate 'Totale structurele kosten').
-    total_costs_storage_capacity = []
-    total_costs_road_capacity = []
-    total_costs_train_capacity = []
-
-    for i in range(len(storage_scenarios)):
-        total_costs_storage_capacity.append(
-            sum([costs_storage_capacity[j][i] for j in costs_storage_capacity]) * -1
-        )
-        total_costs_road_capacity.append(
-            sum([costs_road_capacity[j][i] for j in costs_road_capacity]) * -1
-        )
-        total_costs_train_capacity.append(
-            sum([costs_train_capacity[j][i] for j in costs_train_capacity]) * -1
-        )
-
-    return (
-        total_costs_storage_capacity,
-        total_costs_road_capacity,
-        total_costs_train_capacity,
-    )
-
-
-# Generates output files
-def store_bivas_scenarios(
-    output_path,
-    scenario,
-    df_ref,
-    df_i,
-    freight_distribution_ref,
-    freight_distribution_i,
-):
-    # Store BIVAS output of reference scenario and scenario.
-    with pd.ExcelWriter(
-        output_path.joinpath(f"data_scenario_{scenario}.xlsx")
-    ) as writer:
-        df_ref.iloc[:, :-1].to_excel(
-            writer,
-            sheet_name="Output BIVAS REF2017BP18",
-            header=False,
-            index=False,
-            startrow=1,
-            engine="openpyxl",
-        )
-        df_i.iloc[:, :-1].to_excel(
-            writer,
-            sheet_name="Output BIVAS " + scenario,
-            header=False,
-            index=False,
-            startrow=1,
-            engine="openpyxl",
-        )
-
-        wb = writer.book
-        for col_num, value in enumerate(
-            [
-                "Jaar",
-                "Type Vracht",
-                "NSTR",
-                "Vaarbewegingen [-]",
-                "Totale Vracht [Ton]",
-                "Totale TEU [TEU]",
-                "Reistijd [min]",
-                "Totale Vaarkosten [EUR(2014)]",
-                "Variabele Vaarkosten [EUR(2014)]",
-                "Vaste Vaarkosten [EUR(2014)]",
-                "Afstand [km]",
-                "Totale Tonkm [Tonkm]",
-                "Achtergebleven Vracht [Ton]",
-                "Achtergebleven Vracht Na 3 Dagen [Ton]",
-            ]
-        ):
-            writer.sheets["Output BIVAS REF2017BP18"].cell(
-                row=1, column=col_num + 1
-            ).value = value
-            writer.sheets["Output BIVAS REF2017BP18"].cell(
-                row=1, column=col_num + 1
-            ).font = Font(bold=True)
-            writer.sheets["Output BIVAS " + scenario].cell(
-                row=1, column=col_num + 1
-            ).value = value
-            writer.sheets["Output BIVAS " + scenario].cell(
-                row=1, column=col_num + 1
-            ).font = Font(bold=True)
-
-        freight_distribution_ref.to_excel(
-            writer,
-            sheet_name="Vracht Verdeling REF2017BP18",
-            index=False,
-            engine="openpyxl",
-        )
-        freight_distribution_i.to_excel(
-            writer,
-            sheet_name="Vracht Verdeling " + scenario,
-            index=False,
-            engine="openpyxl",
-        )
-
-        for col_num, value in enumerate(
-            [
-                "Jaar",
-                "Type Vracht",
-                "NSTR",
-                "Direct Vervoerd [Ton]",
-                "Tijdelijk Opgeslagen [Ton]",
-                "Vervoerd Over Weg [Ton]",
-                "Vervoerd Over Spoor [Ton]",
-                "Restant [Ton]",
-                "Totaal Vervoerd [Ton]",
-            ]
-        ):
-            writer.sheets["Vracht Verdeling REF2017BP18"].cell(
-                row=1, column=col_num + 1
-            ).value = value
-            writer.sheets["Vracht Verdeling REF2017BP18"].cell(
-                row=1, column=col_num + 1
-            ).font = Font(bold=True)
-            writer.sheets["Vracht Verdeling " + scenario].cell(
-                row=1, column=col_num + 1
-            ).value = value
-            writer.sheets["Vracht Verdeling " + scenario].cell(
-                row=1, column=col_num + 1
-            ).font = Font(bold=True)
-
-        writer.save()
-
-
-# Generates output figures
-def calculate_welfare_costs(
-    data, data_labels, colors, t, output_path, scenario, storage_scenario=None
-):
-    # Take negative and positive data apart and cumulate.
-    cumulated_data = get_cumulated_array(data, min=0)
-    cumulated_data_neg = get_cumulated_array(data, max=0)
-
-    # Re-merge negative and positive cumulative data.
-    cumulated_data[data < 0] = cumulated_data_neg[data < 0]
-    data_stack = cumulated_data
-
-    formatter = FuncFormatter(millions)
-    figsize = [10, 5]
-    fig, ax = plt.subplots(1, 1, figsize=figsize)
-
-    for i in range(len(data)):
-        ax.bar(
-            x=t,
-            height=data[i],
-            bottom=data_stack[i],
-            color=colors[i],
-            label=data_labels[i],
-        )
-
-    ax.set_xlabel("Years", labelpad=7)
-    ax.set_ylabel("Costs in Millions [EUR (2017)]")
-    ax.set_xticks(np.arange(t[0], t[-1] + 1, 5))
-    ax.set_xticklabels(
-        ["{:d}".format(i) for i in np.arange(t[0], t[-1] + 1, 5)], rotation=90
-    )
-    ax.yaxis.set_major_formatter(formatter)
-    ax.set_title("Totale Welvaartskosten Scenario " + scenario)
-    plt.legend(
-        bbox_to_anchor=(0.5, -0.4),
-        loc="center",
-        ncol=1 if len(data) == 3 else 2,
-        frameon=False,
-    )
-    plt.tight_layout()
-    plt.show()
-    # if not storage_scenario:
-    #     plt.savefig(output_path.joinpath(f'totale_welvaartskosten_scenario_{scenario}.jpg'))
-    #     plt.savefig(output_path.joinpath(f'totale_welvaartskosten_scenario_{scenario}.pdf'))
-    # else:
-    #     plt.savefig(output_path.joinpath(f'totale_welvaartskosten_scenario_{scenario}_{storage_scenario}.jpg'))
-    #     plt.savefig(output_path.joinpath(f'totale_welvaartskosten_scenario_{scenario}_{storage_scenario}.pdf'))
-
-    plt.close()
-
-
-def get_cumulated_array(data, **kwargs):
-    cum = data.clip(**kwargs)
-    cum = np.cumsum(cum, axis=0)
-    array = np.zeros(np.shape(data))
-    array[1:] = cum[:-1]
-    return array
-
-
-def millions(x, pos):
-    return "{:.0f}".format(x * 1e-6)
-
-
-# Reads data and scenario from the other script 'economic_postprocessing_bivas_2050'
-def read_bivas_input(file_path_1, file_path_2, file_path_3, reference):
-    # Open reference worksheet.
-    df = pd.read_excel(open(file_path_1, "rb"), sheet_name=reference).reset_index(
-        drop=True
-    )
-
-    # Add totale vracht niet vervoerd.
-    aux_df_1 = pd.read_excel(open(file_path_2, "rb"), sheet_name=reference).reset_index(
-        drop=True
-    )
-    df["Niet Vervoerd"] = aux_df_1.drop(
-        aux_df_1[
-            (
-                (aux_df_1["Unnamed: 2"] == "Leeg (geen lading)")
-                & (aux_df_1["Unnamed: 1"] != "Overig")
-            )
-            | (
-                (aux_df_1["Unnamed: 1"] == "Overig")
-                & (aux_df_1["Unnamed: 2"] != "Leeg (geen lading)")
-            )
-        ].index
-    )["Totale Vracht (ton)"].values
-
-    # Add totale vracht niet vervoerd na 3 dagen.
-    aux_df_2 = pd.read_excel(open(file_path_3, "rb"), sheet_name=reference).reset_index(
-        drop=True
-    )
-    df["Niet Vervoerd Na 3 Dagen"] = aux_df_2.drop(
-        aux_df_2[
-            (
-                (aux_df_2["Unnamed: 2"] == "Leeg (geen lading)")
-                & (aux_df_2["Unnamed: 1"] != "Overig")
-            )
-            | (
-                (aux_df_2["Unnamed: 1"] == "Overig")
-                & (aux_df_2["Unnamed: 2"] != "Leeg (geen lading)")
-            )
-        ].index
-    )["Totale Vracht (ton)"].values
-
-    # Adjust column names.
-    df.columns = [
-        "Jaartal",
-        "Type Vracht",
-        "NSTR",
-        "Vaarbewegingen",
-        "Totale Vracht",
-        "Totale TEU",
-        "Reistijd",
-        "Totale Vaarkosten",
-        "Variabele Vaarkosten",
-        "Vaste Vaarkosten",
-        "Afstand",
-        "Totale Tonkm",
-        "Achtergebleven Ton",
-        "Achtergebleven Ton Na 3 Dagen",
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+import mido
+
+# import pywinctl as gw
+import pygame
+import zmq
+from matplotlib.colors import (
+    LinearSegmentedColormap,
+    ListedColormap,
+    to_rgb,
+    from_levels_and_colors,
+)
+
+try:
+    from pynput import keyboard as pynput_keyboard
+except ImportError as e:
+    pynput_keyboard = None
+
+import vcl.preprocess
+
+# from vcl.windows import DisplayMap, DisplaySlice
+from vcl.windows import DisplayMap, DisplaySlice, StatsWindow
+from vcl.utils import hand_tracking
+from vcl.load_data import load_preprocessed
+from vcl.interactivity import uid_detection
+
+# Global state variables for layer management
+contour_show = False
+height_map_show = False
+compare = False
+current_layer = ""  # Currently active base layer
+current_overlay = ""  # Currently active overlay layer
+current_tide = ""  # Currently active tide/current visualization
+current_overlays = []  # Stack of active overlays
+
+# Custom colormap for windfarm visualization
+# Colors represent different windfarm categories or states
+windfarm_cmap = [
+    (255 / 255, 255 / 255, 255 / 255, 0.25),
+    (254 / 255, 217 / 255, 142 / 255, 1),
+    (254 / 255, 153 / 255, 41 / 255, 1),
+    (217 / 255, 95 / 255, 14 / 255, 1),
+    (153 / 255, 52 / 255, 4 / 255, 1),
+    (0 / 255, 197 / 255, 255 / 255, 1),
+    (0 / 255, 112 / 255, 192 / 255, 1),
+    (83 / 255, 36 / 255, 118 / 255, 1),
+    (193 / 255, 193 / 255, 193 / 255, 1),
+]
+windfarm_cmap = ListedColormap(windfarm_cmap)
+
+logger = logging.getLogger(__name__)
+
+# Custom colormap for bathymetry (depth) visualization
+# Color scale transitions from deep blue (deep water) to yellow/red (shallow/land)
+bathymetry_cmap = [
+    (0, (10 / 255, 28 / 255, 92 / 255)),
+    (0.13, (10 / 255, 173 / 255, 127 / 255)),  # 0m
+    (0.2, (24 / 255, 181 / 255, 81 / 255)),  # 10m
+    (0.5, (240 / 255, 233 / 255, 50 / 255)),
+    (1, (237 / 255, 189 / 255, 92 / 255)),  # 20m and above
+]
+
+# Create continuous colormap with 5000 discrete steps for smooth gradients
+bathymetry_cmap = LinearSegmentedColormap.from_list("bathy_cmap", bathymetry_cmap, N=20)
+
+gvg_colors, gvg_levels = (
+    [
+        "#004da8",
+        "#267300",
+        "#38a800",
+        "#4ce600",
+        "#55ff00",
+        "#a3ff73",
+        "#d1ff73",
+        "#ffffbe",
+        "#feff73",
+        "#feff00",
+        "#fedd33",
+        "#fec414",
+        "#febf0a",
+        "#feaa00",
+        "#fe8c00",
+        "#fe7300",
+        "#ff5500",
+        "#ff2a00",
+        "#ed0000",
+        "#d90000",
+        "#bf0000",
+        "#a60000",
+        "#730000",
+        "#4b0000",
+    ],
+    [
+        0.0,
+        0.2,
+        0.4,
+        0.6,
+        0.8,
+        1.0,
+        1.2,
+        1.4,
+        1.6,
+        1.8,
+        2.0,
+        2.2,
+        2.4,
+        2.6,
+        2.8,
+        3.0,
+        3.2,
+        3.4,
+        3.6,
+        3.8,
+        4.0,
+        6.0,
+        10.0,
+    ],
+)
+gvg_cmap, gvg_norm = from_levels_and_colors(gvg_levels, gvg_colors, extend="both")
+
+gvg_difference_colors, gvg_difference_levels = (
+    [
+        "#730000",
+        "#ca0000",
+        "#ff6600",
+        "#ecbd00",
+        "#ffe375",
+        "#ffffb3",
+        "#c8c8c8",
+        "#d2ffff",
+        "#8ce8ff",
+        "#00bbea",
+        "#0066ff",
+        "#000099",
+        "#000073",
+    ],
+    [-2.0, -1.0, -0.5, -0.25, -0.1, -0.05, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0],
+)
+gvg_difference_cmap, gvg_difference_norm = from_levels_and_colors(
+    gvg_difference_levels, gvg_difference_colors, extend="both"
+)
+
+colors = [
+    "#0b0887",
+    "#1122ff",
+    "#4f8be6",
+    "#63c7d8",
+    "#8bdc7b",
+    "#d7e44d",
+    "#f0c648",
+    "#ee8d33",
+    "#ef4b22",
+    "#c21f0f",
+]
+grensvlak_cmap = LinearSegmentedColormap.from_list("grensvlak_cmap", colors, N=2000)
+
+land_use_cmap = ListedColormap(
+    [
+        "#4E9A51",  # 1 natuur
+        "#E6C65C",  # 2 landbouw
+        "#4FC3F7",  # 3 recreatie
+        "#BDBDBD",  # 4 bebouwing
     ]
-
-    # Calculate averaged tonkm/ton.
-    df["Gemiddelde Tonkm/ton"] = df["Totale Tonkm"] / df["Totale Vracht"]
-    df["Gemiddelde Tonkm/ton"].fillna(0, inplace=True)
-
-    return df
+)
 
 
-# Part of generating total values for output
-def calculate_distribution_freight(df, modal_shift_road, modal_shift_train):
-    # Collect data per year.
-    aux_df = df.iloc[:, [0, 1, 2, 4, 12, 13]]
-    aux_df = pd.concat(
-        [
-            aux_df,
-            pd.DataFrame(
-                {
-                    "Direct Vervoerd": (
-                        aux_df["Totale Vracht"] - aux_df["Achtergebleven Ton"]
-                    ).tolist(),
-                    "Tijdelijk Opgeslagen": (
-                        aux_df["Achtergebleven Ton"]
-                        - aux_df["Achtergebleven Ton Na 3 Dagen"]
-                    ).tolist(),
-                    "Vervoerd Over Weg": list(np.zeros(len(aux_df.index))),
-                    "Vervoerd Over Spoor": list(np.zeros(len(aux_df.index))),
-                }
-            ),
-        ],
-        axis=1,
-    )
+def build_dataset_kwargs(datasets: dict):
+    """Build layer display configuration from preprocessed datasets.
 
-    for key in modal_shift_road:
-        if key != "Container":
-            aux_df["Vervoerd Over Weg"] = np.where(
-                ((aux_df["Type Vracht"] != "Container") & (aux_df["NSTR"] == key)),
-                aux_df["Achtergebleven Ton Na 3 Dagen"] * modal_shift_road[key],
-                aux_df["Vervoerd Over Weg"],
-            )
+    This avoids maintaining large hard-coded layer maps by inspecting the first
+    dataset group and selecting only ndarray-based layers.
+    """
+    excluded_layers = {
+        "extent",
+        "mid_point",
+        "angle",
+        "crs",
+        "stats",
+        "animations",
+        "particles",
+        "interactivity",
+    }
 
-            aux_df["Vervoerd Over Spoor"] = np.where(
-                ((aux_df["Type Vracht"] != "Container") & (aux_df["NSTR"] == key)),
-                aux_df["Achtergebleven Ton Na 3 Dagen"] * modal_shift_train[key],
-                aux_df["Vervoerd Over Spoor"],
-            )
+    first_group_key = next(iter(datasets.keys()))
+    group = datasets[first_group_key]
+    dataset_kwargs = {}
 
+    for layer_name, layer_value in group.items():
+        if layer_name in excluded_layers:
+            continue
+        if not isinstance(layer_value, np.ndarray):
+            continue
+
+        if layer_name == "bathymetry":
+            dataset_kwargs[layer_name] = {
+                "type": "CMAP",
+                "cmap": bathymetry_cmap,
+                "norm": mpl.colors.Normalize(vmin=-6, vmax=40),
+            }
         else:
-            aux_df["Vervoerd Over Weg"] = np.where(
-                aux_df["Type Vracht"] == "Container",
-                aux_df["Achtergebleven Ton Na 3 Dagen"] * modal_shift_road[key],
-                aux_df["Vervoerd Over Weg"],
-            )
-            aux_df["Vervoerd Over Spoor"] = np.where(
-                aux_df["Type Vracht"] == "Container",
-                aux_df["Achtergebleven Ton Na 3 Dagen"] * modal_shift_train[key],
-                aux_df["Vervoerd Over Spoor"],
-            )
+            dataset_kwargs[layer_name] = {"type": "RGB", "alpha": 0.7}
 
-    aux_df["Restant"] = aux_df["Achtergebleven Ton Na 3 Dagen"] - (
-        aux_df["Vervoerd Over Weg"] + aux_df["Vervoerd Over Spoor"]
-    )
-    aux_df.drop(
-        columns=["Achtergebleven Ton", "Achtergebleven Ton Na 3 Dagen"], inplace=True
-    )
-    freight_distribution = aux_df[
-        [
-            "Jaartal",
-            "Type Vracht",
-            "NSTR",
-            "Direct Vervoerd",
-            "Tijdelijk Opgeslagen",
-            "Vervoerd Over Weg",
-            "Vervoerd Over Spoor",
-            "Restant",
-            "Totale Vracht",
-        ]
+    return dataset_kwargs
+
+
+def build_display_dataset_kwargs(datasets: dict):
+    """Build display kwargs while preserving specialized styling for known layers."""
+    dataset_kwargs = build_dataset_kwargs(datasets)
+
+    layer_overrides = {
+        "basemap": {"type": "RGB", "alpha": 1},
+        "bathymetry": {
+            "type": "CMAP",
+            "cmap": bathymetry_cmap,
+            "norm": mpl.colors.Normalize(vmin=-6, vmax=40),
+        },
+        "coastal_zone": {"type": "RGB", "alpha": 1.0},
+        "demersal_fish_areas": {"type": "RGB", "alpha": 1.0},
+        "demersal_fish_catch": {"type": "RGB", "alpha": 1.0},
+        "ecotope_litoral_zones": {"type": "RGB", "alpha": 1.0},
+        "eelgrass_presence": {"type": "RGB", "alpha": 1.0},
+    }
+
+    for layer_name, overrides in layer_overrides.items():
+        if layer_name in dataset_kwargs:
+            dataset_kwargs[layer_name] = dataset_kwargs[layer_name] | overrides
+
+    return dataset_kwargs
+
+
+def build_museum_keyboard_layer_map(dataset_kwargs: dict):
+    """Map number keys to the first ten non-basemap layers for local testing."""
+    keys = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
+    layers = [
+        layer
+        for layer in dataset_kwargs
+        if layer != "basemap" and layer != "bathymetry"
     ]
+    return dict(zip(keys, layers[: len(keys)]))
 
-    return freight_distribution
+
+def cycle_museum_layer(layer_names, current_layer, step):
+    """Return the next or previous test layer name."""
+    if not layer_names:
+        return None
+
+    if current_layer not in layer_names:
+        return layer_names[0]
+
+    current_index = layer_names.index(current_layer)
+    next_index = (current_index + step) % len(layer_names)
+    return layer_names[next_index]
 
 
-# Part of generating total values for output
-def calculate_npv(
-    storage_scenarios,
-    variable_costs_sailing_ref,
-    variable_costs_storage_and_sailing_ref,
-    variable_costs_modal_shift_ref,
-    variable_costs_sailing_i,
-    variable_costs_storage_and_sailing_i,
-    variable_costs_modal_shift_i,
-    total_costs_storage_capacity,
-    total_costs_road_capacity,
-    total_costs_train_capacity,
-    future_time,
-    shift,
-    discount_rate,
+def handle_museum_keyboard_input(event, display, keyboard_layer_map):
+    """Handle focused-window keyboard shortcuts for museum-mode testing."""
+    if event.type != pygame.KEYDOWN:
+        return False
+
+    key_to_label = {
+        pygame.K_1: "1",
+        pygame.K_2: "2",
+        pygame.K_3: "3",
+        pygame.K_4: "4",
+        pygame.K_5: "5",
+        pygame.K_6: "6",
+        pygame.K_7: "7",
+        pygame.K_8: "8",
+        pygame.K_9: "9",
+        pygame.K_0: "0",
+    }
+    if event.key in key_to_label:
+        layer_name = keyboard_layer_map.get(key_to_label[event.key])
+        if layer_name is None:
+            return False
+        display.change_layer(layer_name)
+        return True
+
+    layer_names = list(keyboard_layer_map.values())
+    if event.key == pygame.K_LEFTBRACKET:
+        next_layer = cycle_museum_layer(layer_names, display.current_layer, -1)
+        if next_layer is None:
+            return False
+        display.change_layer(next_layer)
+        return True
+
+    if event.key == pygame.K_RIGHTBRACKET:
+        next_layer = cycle_museum_layer(layer_names, display.current_layer, 1)
+        if next_layer is None:
+            return False
+        display.change_layer(next_layer)
+        return True
+
+    if event.key == pygame.K_MINUS:
+        display.change_layer(None)
+        return True
+
+    return False
+
+
+def make_listen_sockets():
+    """Create and configure ZeroMQ subscriber sockets for inter-process communication.
+
+    This function initializes multiple ZMQ subscriber sockets on different ports to
+    receive messages from various input sources (keyboard, MIDI, hand tracking, UID
+    detection). Each socket subscribes to specific topics and some use CONFLATE to
+    ensure only the latest message is received.
+
+    Returns:
+        dict: Dictionary containing ZMQ context, sockets, and poller with keys:
+            - context: ZMQ context object
+            - maps: Socket for map layer change commands (port 5556, 5557)
+            - pygame_2: Socket for pygame instance selection (port 5556)
+            - year: Socket for year/time period changes (port 5556)
+            - slice: Socket for cross-section slice updates (port 5556, 5558)
+            - hands: Socket for hand tracking coordinates (port 5557, 5558)
+            - uid: Socket for UID detection results (port 5558)
+            - poller: ZMQ poller for multiplexing socket events
+
+    Note:
+        CONFLATE option ensures only the most recent message is kept in the queue,
+        preventing lag from accumulated messages during heavy processing.
+    """
+    context = zmq.Context()
+
+    socket1 = context.socket(zmq.SUB)
+    socket1.setsockopt(zmq.CONFLATE, 1)
+    socket1.connect("tcp://localhost:5556")
+    socket1.connect("tcp://localhost:5557")
+    socket1.connect("tcp://localhost:5558")
+    socket1.subscribe("maps")
+
+    socket2 = context.socket(zmq.SUB)
+    socket2.connect("tcp://localhost:5556")
+    socket2.subscribe("pygame_2")
+
+    socket3 = context.socket(zmq.SUB)
+    socket3.setsockopt(zmq.CONFLATE, 1)
+    socket3.connect("tcp://localhost:5556")
+    socket3.connect("tcp://localhost:5558")
+    socket3.subscribe("slice")
+
+    socket4 = context.socket(zmq.SUB)
+    socket4.setsockopt(zmq.CONFLATE, 1)
+    socket4.connect("tcp://localhost:5556")
+    socket4.subscribe("year")
+
+    socket5 = context.socket(zmq.SUB)
+    socket5.setsockopt(zmq.CONFLATE, 1)
+    socket5.connect("tcp://localhost:5557")
+    socket5.connect("tcp://localhost:5558")
+    socket5.subscribe("hands")
+
+    socket6 = context.socket(zmq.SUB)
+    socket6.setsockopt(zmq.CONFLATE, 1)
+    socket6.connect("tcp://localhost:5558")
+    socket6.subscribe("uid")
+
+    poller = zmq.Poller()
+    poller.register(socket1, zmq.POLLIN)
+    poller.register(socket2, zmq.POLLIN)
+    poller.register(socket3, zmq.POLLIN)
+    poller.register(socket4, zmq.POLLIN)
+    poller.register(socket5, zmq.POLLIN)
+    poller.register(socket6, zmq.POLLIN)
+
+    sockets = {
+        "context": context,
+        "maps": socket1,
+        "pygame_2": socket2,
+        "year": socket4,
+        "slice": socket3,
+        "hands": socket5,
+        "uid": socket6,
+        "poller": poller,
+    }
+    return sockets
+
+
+def displaymap(
+    data_path,
+    museum_mode=False,
+    inactivity_timeout=120.0,
+    default_layer="overview",
+    render_fps=60,
+    year_loop_fps=1.0,
 ):
-    npv = []
+    """Main map display window showing geospatial layers and overlays.
 
-    # For each scenario [Low, Average, High].
-    for j in range(len(storage_scenarios)):
-        # Calculate the yearly costs over the period 2018 - ...
-        data_ref = np.array(
-            [
-                mean(np.array(variable_costs_sailing_ref)[:, 3]),
-                mean(np.array(variable_costs_storage_and_sailing_ref)[:, 1]),
-                mean(np.array(variable_costs_modal_shift_ref)[:, -1]),
-                0,
-                0,
-                0,
-            ]
+    This function creates and runs the primary map visualization window. It handles
+    layer switching, overlay management, year changes, hand tracking visualization,
+    and current/tide animations. Messages are received via ZMQ sockets
+    from keyboard, MIDI, and tracking modules.
+
+    Args:
+        datasets: Preprocessed dataset dictionary (not used - data is loaded internally).
+
+    Socket Messages:
+        - maps: Layer change commands in format "layer_name,layer_type"
+        - slice: Slice index for cross-section line positioning
+        - year: Year/time period for temporal data
+        - hands: Hand tracking coordinates in format "x,y"
+
+    Note:
+        Runs in an infinite loop until the process is terminated. Uses non-blocking
+        ZMQ polling with 10ms timeout to maintain responsiveness.
+    """
+    datasets = load_preprocessed(data_path=data_path)
+    sockets = make_listen_sockets()
+    poller = sockets["poller"]
+
+    dataset_kwargs = build_dataset_kwargs(datasets)
+    dataset_kwargs = {
+        "basemap": {"type": "RGB", "alpha": 1},
+        "bathymetry": {
+            "type": "CMAP",
+            "cmap": bathymetry_cmap,
+            "norm": mpl.colors.Normalize(vmin=-6, vmax=40),
+        },
+        "coastal_zone": {"type": "RGB", "alpha": 1.0},
+        "demersal_fish_areas": {"type": "RGB", "alpha": 1.0},
+        "demersal_fish_catch": {"type": "RGB", "alpha": 1.0},
+        "ecotope_litoral_zones": {"type": "RGB", "alpha": 1.0},
+        "eelgrass_presence": {"type": "RGB", "alpha": 1.0},
+    }
+    socket = sockets["maps"]
+    socket_slice = sockets["slice"]
+    socket_year = sockets["year"]
+    socket_hands = sockets["hands"]
+    try:
+        display = DisplayMap.DisplayMap(
+            datasets=datasets,
+            start_year="1970",
+            flow_data={},
+            animations_data=datasets[""]["animations"],
+            sounds={},
+            dataset_kwargs=dataset_kwargs,
+            bg_layer="basemap",
+            mask_layer=None,
+            i_max=127,
+            aspect_ratio=1920 / 1080,
+            target_fps=render_fps,
         )
+    except Exception as e:
+        print(e)
+        return
 
-        data_i = np.array(
-            [
-                mean(np.array(variable_costs_sailing_i)[:, 3]),
-                mean(np.array(variable_costs_storage_and_sailing_i)[:, 1]),
-                mean(np.array(variable_costs_modal_shift_i)[:, -1]),
-                total_costs_storage_capacity[j],
-                total_costs_road_capacity[j],
-                total_costs_train_capacity[j],
-            ]
-        )
+    if museum_mode:
+        display.enter_fullscreen()
+        display.disable_mouse()
 
-        data = np.array([data_ref])
+    if default_layer in dataset_kwargs:
+        display.change_layer(default_layer)
+    if default_layer in datasets[""]["animations"]:
+        display.play_animation(default_layer)
 
-        for k in range(len(future_time)):
-            data = np.concatenate(
-                [
-                    data,
-                    np.array(
-                        [
-                            data[k]
-                            + (data_i - data_ref)
-                            / (np.ones(len(data_ref)) * len(future_time))
-                        ]
-                    ),
-                ]
+    available_years = sorted([year for year in datasets.keys() if year != ""])
+    auto_year_loop = museum_mode and len(available_years) > 1 and year_loop_fps > 0
+    year_loop_interval = 1.0 / year_loop_fps if auto_year_loop else None
+    next_year_switch = time.monotonic() + year_loop_interval if auto_year_loop else None
+    current_year_index = 0
+    museum_keyboard_layer_map = build_museum_keyboard_layer_map(dataset_kwargs)
+
+    if museum_mode:
+        logger.info(
+            "Museum keyboard shortcuts enabled: %s | '[' and ']' cycle layers | '-' clears to basemap",
+            ", ".join(
+                f"{key}={value}" for key, value in museum_keyboard_layer_map.items()
             )
-
-        # Cummulated domistic yearly costs over the period 2018 - ...
-        cumulated_data = np.sum(data, axis=1) * shift
-
-        # Calculate the net present value [EUR (2017)].
-        npv.append(npf.npv(discount_rate, cumulated_data))
-
-    return npv
-
-
-# Generates total values for output
-def store_costs_and_npv(
-    output_path,
-    scenario,
-    t,
-    variable_costs_sailing_ref,
-    variable_costs_storage_and_sailing_ref,
-    variable_costs_modal_shift_ref,
-    variable_costs_sailing_i,
-    variable_costs_storage_and_sailing_i,
-    variable_costs_modal_shift_i,
-    storage_scenarios,
-    total_costs_storage_capacity,
-    total_costs_road_capacity,
-    total_costs_train_capacity,
-    delta_variabele_costs_sailing,
-    delta_variable_costs_storage_and_sailing,
-    delta_variable_costs_modal_shift,
-    scenario_year,
-    npv,
-):
-    # Store variable costs for reference scenario.
-    wb = load_workbook(filename=output_path.joinpath(f"data_scenario_{scenario}.xlsx"))
-    ws = wb.create_sheet()
-    ws.title = "Variabele Kosten REF2017BP18"
-    ws.append(
-        [
-            "Jaar",
-            "Gecorrigeerde Vaarkosten Bulk [EUR(2017)]",
-            "Gecorrigeerde Vaarkosten Containers [EUR(2017)]",
-            "Consumentensurplus Bulk [EUR(2017)]",
-            "Consumentensurplus Containers [EUR(2017)]",
-            "Totale Vaarkosten Bulk [EUR(2017)]",
-            "Totale Vaarkosten Containers [EUR(2017)]",
-            "Totale Vaarkosten [EUR(2017)]",
-            "Tijdelijk Opslag en Alsnog Varen Bulk [EUR(2017)]",
-            "Tijdelijk Opslag en Alsnog Varen Containers [EUR(2017)]",
-            "Totale Tijdelijk Opslag en Alsnog Varen [EUR(2017)]",
-            "Modal Shift Weg Transport Bulk [EUR(2017)]",
-            "Modal Shift Weg Transport Containers [EUR(2017)]",
-            "Modal Shift Spoor Transport Bulk [EUR(2017)]",
-            "Modal Shift Spoor Transport Containers [EUR(2017)]",
-            "Totale Modal Shift Weg Transport [EUR(2017)]",
-            "Totale Modal Shift Spoor Transport [EUR(2017)]",
-            "Totale Modal Shift [EUR(2017)]",
-        ]
-    )
-
-    for i in range(len(t)):
-        ws.append(
-            [
-                t[i],
-                variable_costs_sailing_ref[i][0][0],
-                variable_costs_sailing_ref[i][0][1],
-                variable_costs_sailing_ref[i][1][0],
-                variable_costs_sailing_ref[i][1][1],
-                variable_costs_sailing_ref[i][2][0],
-                variable_costs_sailing_ref[i][2][1],
-                variable_costs_sailing_ref[i][3],
-                variable_costs_storage_and_sailing_ref[i][0][0],
-                variable_costs_storage_and_sailing_ref[i][0][1],
-                variable_costs_storage_and_sailing_ref[i][1],
-                variable_costs_modal_shift_ref[i][0],
-                variable_costs_modal_shift_ref[i][1],
-                variable_costs_modal_shift_ref[i][2],
-                variable_costs_modal_shift_ref[i][3],
-                variable_costs_modal_shift_ref[i][4],
-                variable_costs_modal_shift_ref[i][5],
-                variable_costs_modal_shift_ref[i][6],
-            ]
+            or "no numbered layer shortcuts available",
         )
 
-    # Store variable costs for scenario.
-    ws = wb.create_sheet()
-    ws.title = "Variabele Kosten " + scenario
-    ws.append(
-        [
-            "Jaar",
-            "Gecorrigeerde Vaarkosten Bulk [EUR(2017)]",
-            "Gecorrigeerde Vaarkosten Containers [EUR(2017)]",
-            "Consumentensurplus Bulk [EUR(2017)]",
-            "Consumentensurplus Containers [EUR(2017)]",
-            "Totale Vaarkosten Bulk [EUR(2017)]",
-            "Totale Vaarkosten Containers [EUR(2017)]",
-            "Totale Vaarkosten [EUR(2017)]",
-            "Tijdelijk Opslag en Alsnog Varen Bulk [EUR(2017)]",
-            "Tijdelijk Opslag en Alsnog Varen Containers [EUR(2017)]",
-            "Totale Tijdelijk Opslag en Alsnog Varen [EUR(2017)]",
-            "Modal Shift Weg Transport Bulk [EUR(2017)]",
-            "Modal Shift Weg Transport Containers [EUR(2017)]",
-            "Modal Shift Spoor Transport Bulk [EUR(2017)]",
-            "Modal Shift Spoor Transport Containers [EUR(2017)]",
-            "Totale Modal Shift Weg Transport [EUR(2017)]",
-            "Totale Modal Shift Spoor Transport [EUR(2017)]",
-            "Totale Modal Shift [EUR(2017)]",
-        ]
-    )
+    if auto_year_loop:
+        display.change_year(available_years[current_year_index])
 
-    for i in range(len(t)):
-        ws.append(
-            [
-                t[i],
-                variable_costs_sailing_i[i][0][0],
-                variable_costs_sailing_i[i][0][1],
-                variable_costs_sailing_i[i][1][0],
-                variable_costs_sailing_i[i][1][1],
-                variable_costs_sailing_i[i][2][0],
-                variable_costs_sailing_i[i][2][1],
-                variable_costs_sailing_i[i][3],
-                variable_costs_storage_and_sailing_i[i][0][0],
-                variable_costs_storage_and_sailing_i[i][0][1],
-                variable_costs_storage_and_sailing_i[i][1],
-                variable_costs_modal_shift_i[i][0],
-                variable_costs_modal_shift_i[i][1],
-                variable_costs_modal_shift_i[i][2],
-                variable_costs_modal_shift_i[i][3],
-                variable_costs_modal_shift_i[i][4],
-                variable_costs_modal_shift_i[i][5],
-                variable_costs_modal_shift_i[i][6],
-            ]
-        )
+    # display.init_arrowmanager(170)
 
-    # Store structural costs for scenario.
-    ws = wb.create_sheet()
-    ws.title = "Structurele Kosten " + scenario
-    ws.append(
-        [
-            "Opslagscenario",
-            "Opslagcapaciteit [EUR(2017)]",
-            "Wegcapaciteit [EUR(2017)]",
-            "Spoorcapaciteit [EUR(2017)]",
-        ]
-    )
+    last_activity = time.monotonic()
 
-    for i in range(len(storage_scenarios)):
-        ws.append(
-            [
-                storage_scenarios[i],
-                total_costs_storage_capacity[i],
-                total_costs_road_capacity[i],
-                total_costs_train_capacity[i],
-            ]
-        )
+    def mark_activity():
+        nonlocal last_activity
+        last_activity = time.monotonic()
 
-    # Store delta variable costs.
-    ws = wb.create_sheet()
-    ws.title = "Delta Variabele Kosten"
-    ws.append(
-        [
-            "Jaar",
-            "Totale Vaarkosten [EUR(2017)]",
-            "Tijdelijk Opslag en Alsnog Varen[EUR(2017)]",
-            "Modal Shift [EUR(2017)]",
-        ]
-    )
+    coords = None
+    while True:
+        try:
+            if museum_mode:
+                for event in pygame.event.get([pygame.KEYDOWN]):
+                    if handle_museum_keyboard_input(
+                        event, display, museum_keyboard_layer_map
+                    ):
+                        mark_activity()
 
-    for i in range(len(t)):
-        ws.append(
-            [
-                t[i],
-                delta_variabele_costs_sailing[i],
-                delta_variable_costs_storage_and_sailing[i],
-                delta_variable_costs_modal_shift[i],
-            ]
-        )
+            socks = dict(poller.poll(10))
+            # If slider sends message, update vertical line
+            if socket in socks and socks[socket] == zmq.POLLIN:
+                topic, message = socket.recv(zmq.DONTWAIT).split()
+                message = message.decode("utf-8")
+                layer, view_type = message.split(",")
+                if view_type == "tide":
+                    display.init_arrowmanager(layer)
+                    # display.init_arrowmanager(layer)
+                elif view_type == "overlay":
+                    display.display_overlay(layer)
+                elif view_type == "mask":
+                    display.display_mask()
+                elif view_type == "animation":
+                    display.play_animation(layer)
+                else:
+                    display.change_layer(layer)
+                mark_activity()
 
-    # Store net present value.
-    ws = wb.create_sheet()
-    ws.title = "Netto Contante Waarde"
-    ws.append(["Scenario Jaar", "Opslagscenario", "Netto Contante Waarde [EUR(2017)]"])
+            if socket_slice in socks and socks[socket_slice] == zmq.POLLIN:
+                topic, message = socket_slice.recv(zmq.DONTWAIT).split()
+                slice_index = float(message)
+                display.change_line_index(slice_index)
+                mark_activity()
 
-    for i in range(len(storage_scenarios)):
-        ws.append([scenario_year, storage_scenarios[i], npv[i]])
+            if socket_year in socks and socks[socket_year] == zmq.POLLIN:
+                topic, message = socket_year.recv(zmq.DONTWAIT).split()
+                year = message.decode("utf-8")
+                display.change_year(year)
+                mark_activity()
 
-    # Save workbook.
-    wb.save(filename=output_path.joinpath(f"data_scenario_{scenario}.xlsx"))
+            if (
+                not museum_mode
+                and socket_hands in socks
+                and socks[socket_hands] == zmq.POLLIN
+            ):
+                topic, coords = socket_hands.recv(zmq.DONTWAIT).split()
+                coords = coords.decode("utf-8")
+                xcoord, ycoord = coords.split(",")
+                xcoord = float(xcoord)
+                ycoord = float(ycoord)
+                coords = (xcoord, ycoord)
+                display.start_hand_tracking(coords)
+                mark_activity()
 
-    # Generating plots in which ranking is used
+            now = time.monotonic()
+            if auto_year_loop and now >= next_year_switch:
+                current_year_index = (current_year_index + 1) % len(available_years)
+                display.change_year(available_years[current_year_index])
+                next_year_switch = now + year_loop_interval
+
+            global current_layer
+            if (
+                museum_mode
+                and inactivity_timeout > 0
+                and now - last_activity >= inactivity_timeout
+                and (display.current_layer != default_layer or display.show_animation)
+            ):
+                if default_layer == "basemap":
+                    display.change_layer(None)
+                elif (
+                    default_layer in datasets[""]["animations"]
+                    and display.show_animation == False
+                ):
+                    display.play_animation(default_layer)
+                    current_layer = "satellite"
+                # else:
+                #     display.change_layer(default_layer)
+                last_activity = now
+        except Exception as e:
+            print(f"Error occurred: {e}")
+            traceback.print_exc()
+
+        display.draw_layers()
 
 
-def calculate_difference_welfare_costs(
-    storage_scenarios,
-    delta_variabele_costs_sailing,
-    delta_variable_costs_storage_and_sailing,
-    delta_variable_costs_modal_shift,
-    total_costs_storage_capacity,
-    total_costs_road_capacity,
-    total_costs_train_capacity,
-    t,
-    output_path,
-    scenario,
-):
-    # For each storage scenario [low, average, high].
-    for i in range(len(storage_scenarios)):
-        # Get ranking index of the sum of delta_welfare_effect, delta_variable_costs_storage_and_sailing and delta_variable_costs_modal_shift.
-        sort_index = np.argsort(
-            [
-                sum(j)
-                for j in zip(
-                    delta_variabele_costs_sailing,
-                    delta_variable_costs_storage_and_sailing,
-                    delta_variable_costs_modal_shift,
-                )
-            ]
-        )[::-1]
+def museum_button_publisher(inactivity_timeout=120.0):
+    """Publish a fixed 5-button command set for museum kiosk usage.
 
-        # Rank delta_welfare_effect, delta_variable_costs_storage_and_sailing and delta_variable_costs_modal_shift according to ranking index.
-        data = np.array(
-            [
-                [delta_variabele_costs_sailing[j] for j in sort_index],
-                [delta_variable_costs_storage_and_sailing[j] for j in sort_index],
-                [delta_variable_costs_modal_shift[j] for j in sort_index],
-                [total_costs_storage_capacity[i]] * len(t),
-                [total_costs_road_capacity[i]] * len(t),
-                [total_costs_train_capacity[i]] * len(t),
-            ]
-        )
+    Mappings:
+        1: default overview
+        2: water depth
+        3: risk zone
+        4: adjusted building strategy
+        5: compartmentalisation strategy
 
-        data_labels = [
-            "Variabele Kosten - Varen, Inclusief Vraagsubstitutie",
-            "Variabele Kosten - Tijdelijke Opslag en Alsnog Varen",
-            "Variabele Kosten - Modal Shift",
-            "Structurele Kosten - Toename Opslagcapaciteit",
-            "Structurele Kosten - Toename Wegcapaciteit",
-            "Structurele Kosten - Toename Spoorcapaciteit",
-        ]
-        colors = [
-            "navy",
-            "royalblue",
-            "cornflowerblue",
-            "lightsteelblue",
-            "slategrey",
-            "orange",
-        ]
+    Args:
+        inactivity_timeout: Seconds before state expires and double-press toggle resets (matches displaymap inactivity_timeout).
+    """
+    context = zmq.Context()
+    socket = context.socket(zmq.PUB)
+    socket.setsockopt(zmq.CONFLATE, 1)
+    socket.bind("tcp://*:5556")
 
-        # Take negative and positive data apart and cumulate.
-        cumulated_data = get_cumulated_array(data, min=0)
-        cumulated_data_neg = get_cumulated_array(data, max=0)
+    joy_button_to_layer = {
+        0: "land_use,layer",
+        1: "bathymetry,layer",
+        2: "gvg,layer",
+        3: "grensvlak,layer",
+        4: "gvg_difference,layer",
+    }
+    keyboard_key_to_layer = {
+        "1": "coastal_zone,layer",
+        "2": "demersal_fish_areas,layer",
+        "3": "demersal_fish_catch,layer",
+        "4": "ecotope_litoral_zones,layer",
+        "5": "eelgrass_presence,layer",
+    }
 
-        # Re-merge negative and positive cumulative data.
-        cumulated_data[data < 0] = cumulated_data_neg[data < 0]
-        data_stack = cumulated_data
+    last_press_times = {}
 
-        formatter = FuncFormatter(millions)
-        figsize = [10, 5]
-        fig, ax = plt.subplots(1, 1, figsize=figsize)
+    def change_layer(text):
+        layer_name = text.split(",")[0]
+        layer_type = text.split(",")[1]
+        global current_layer, current_overlay, current_tide, current_overlays
 
-        for j in range(len(data)):
-            ax.bar(
-                x=t,
-                height=data[j],
-                bottom=data_stack[j],
-                color=colors[j],
-                label=data_labels[j],
+        current_time = time.time()
+        time_since_last_press = current_time - last_press_times.get(layer_name, 0)
+
+        if text.split(",")[0] == "":
+            socket.send_string(f"maps {text}")
+            current_layer = ""
+            current_tide = ""
+        elif (
+            current_layer == text or current_tide == text
+        ) and time_since_last_press < inactivity_timeout:
+            # Only trigger toggle if same button pressed within inactivity_timeout window (double-press feature)
+            socket.send_string(f"maps satellite,animation")
+            if layer_type == "layer":
+                current_layer = ""  # Clear state after toggle
+            elif layer_type == "tide":
+                current_tide = ""
+        else:
+            socket.send_string(f"maps {text}")
+            if layer_type == "layer":
+                current_layer = text
+            elif layer_type == "tide":
+                current_tide = text
+            elif layer_type == "overlay" and text in current_overlays:
+                current_overlay = ""
+                current_overlays.remove(text)
+            elif layer_type == "overlay" and text not in current_overlays:
+                current_overlay = text
+                current_overlays.append(text)
+            elif layer_type == "animation":
+                current_layer = ""
+                current_tide = ""
+
+        last_press_times[layer_name] = current_time
+
+    pressed_keyboard_keys = set()
+    keyboard_listener = None
+
+    def on_press(key):
+        key_char = getattr(key, "char", None)
+        if key_char not in keyboard_key_to_layer or key_char in pressed_keyboard_keys:
+            return
+        pressed_keyboard_keys.add(key_char)
+        change_layer(keyboard_key_to_layer[key_char])
+
+    def on_release(key):
+        key_char = getattr(key, "char", None)
+        if key_char is not None:
+            pressed_keyboard_keys.discard(key_char)
+
+    if pynput_keyboard is not None:
+        try:
+            keyboard_listener = pynput_keyboard.Listener(
+                on_press=on_press,
+                on_release=on_release,
             )
+            keyboard_listener.start()
+        except Exception as exc:
+            keyboard_listener = None
+            logger.warning("Global museum keyboard listener unavailable: %s", exc)
+    else:
+        logger.warning(
+            "pynput is not installed; use the focused map window keyboard shortcuts for museum-mode testing"
+        )
 
-        ax.set_xlabel("Years", labelpad=7)
-        ax.set_ylabel("Costs in Millions [EUR (2017)]")
-        ax.set_xticks(np.arange(t[0], t[-1] + 1, 5))
-        ax.set_xticklabels(["{:d}".format(j) for j in np.arange(0, len(t), 5)])
-        ax.yaxis.set_major_formatter(formatter)
-        ax.set_title("Verschil Welvaartskosten REF2017BP18 en Scenario " + scenario)
-        plt.legend(bbox_to_anchor=(0.5, -0.4), loc="center", ncol=2, frameon=False)
-        plt.tight_layout()
-        plt.show()
-        # plt.savefig(output_path.joinpath(f'delta_welvaartskosten_scenario_{scenario}_{storage_scenarios[i]}.jpg'))
-        # plt.savefig(output_path.joinpath(f'delta_welvaartskosten_scenario_{scenario}_{storage_scenarios[i]}.pdf'))
-        plt.close()
+    pygame.init()
+    pygame.joystick.init()
+    joysticks = []
+    for joystick_index in range(pygame.joystick.get_count()):
+        joystick = pygame.joystick.Joystick(joystick_index)
+        joystick.init()
+        joysticks.append(joystick)
+
+    if not joysticks and keyboard_listener is None:
+        logger.warning(
+            "museum_button_publisher running without joystick or global keyboard listener; use the map window keyboard shortcuts instead"
+        )
+
+    pressed_joystick_buttons = set()
+
+    try:
+        while True:
+            pygame.event.pump()
+            for joystick_index, joystick in enumerate(joysticks):
+                for button_index, layer_name in joy_button_to_layer.items():
+                    if button_index >= joystick.get_numbuttons():
+                        pressed_joystick_buttons.discard((joystick_index, button_index))
+                        continue
+
+                    is_pressed = bool(joystick.get_button(button_index))
+                    button_key = (joystick_index, button_index)
+                    if is_pressed and button_key not in pressed_joystick_buttons:
+                        pressed_joystick_buttons.add(button_key)
+                        change_layer(layer_name)
+                    elif not is_pressed:
+                        pressed_joystick_buttons.discard(button_key)
+
+            time.sleep(0.02)
+    finally:
+        if keyboard_listener is not None:
+            keyboard_listener.stop()
+        pygame.joystick.quit()
+        pygame.quit()
+        sys.exit()
+
+
+def displaystats(data_path):
+    """Statistics and information panel display window.
+
+    This function creates a window showing statistical information, charts, and
+    infographics for the selected layer. It responds to layer changes and UID
+    detection for interactive navigation.
+
+    Args:
+        datasets: Preprocessed dataset dictionary (not used - data is loaded internally).
+
+    Socket Messages:
+        - maps: Layer selection for displaying corresponding statistics
+        - uid: UID detection results for interactive layer navigation
+
+    Note:
+        Uses matplotlib's pause() for rendering updates. Certain layers are ignored
+        (mask, animation, 20, 30) as they don't have associated statistics.
+    """
+    datasets = load_preprocessed(data_path=data_path)
+    sockets = make_listen_sockets()
+    poller = sockets["poller"]
+
+    socket = sockets["maps"]
+    socket_uid = sockets["uid"]
+    socket_slice = sockets["slice"]
+    socket_year = sockets["year"]
+
+    # dataset_kwargs = {
+    #     "fishery": {"image": {"title": ""}},
+    #     "fishing_catch": {"image": {"title": ""}},
+    # }
+    display = StatsWindow.StatsWindow(
+        datasets[""]["stats"],
+        dataset_kwargs={},
+        layers_to_ignore=["mask", "animation", "20", "30"],
+        overlay_layers=[
+            "eez",
+            "vessel-traffic",
+            "ospar",
+            "owf_2030",
+            "owf_2040",
+            "owf_all",
+        ],
+    )
+
+    while True:
+        socks = dict(poller.poll(10))
+        # If slider sends message, update vertical line
+        if socket in socks and socks[socket] == zmq.POLLIN:
+            topic, message = socket.recv(zmq.DONTWAIT).split()
+            message = message.decode("utf-8")
+            layer, view_type = message.split(",")
+            display.change_layer(layer)
+        if socket_uid in socks and socks[socket_uid] == zmq.POLLIN:
+            try:
+                topic, coords = socket_uid.recv(zmq.DONTWAIT).split()
+                coords = coords.decode("utf-8")
+                display.change_layer(coords)
+            except Exception as e:
+                print(e)
+        plt.pause(0.01)
+
+
+def displayslice(data_path):
+    """Cross-section slice visualization window.
+
+    This function creates a window displaying vertical or horizontal cross-sections
+    through the data at the current slice position. The slice position is controlled
+    by keyboard/MIDI input.
+
+    Args:
+        datasets: Preprocessed dataset dictionary (not used - data is loaded internally).
+
+    Socket Messages:
+        - slice: Slice index position for updating the cross-section view
+
+    Note:
+        Currently uses empty slice_datasets and dataset_kwargs - implementation
+        may be incomplete or requires configuration.
+    """
+    datasets = load_preprocessed(data_path=data_path)
+    sockets = make_listen_sockets()
+    poller = sockets["poller"]
+    socket_slice = sockets["slice"]
+
+    slice_datasets = {}
+
+    dataset_kwargs = {}
+
+    display = DisplaySlice.DisplaySlice(slice_datasets, dataset_kwargs)
+    while True:
+        socks = dict(poller.poll(10))
+
+        if socket_slice in socks and socks[socket_slice] == zmq.POLLIN:
+            topic, message = socket_slice.recv(zmq.DONTWAIT).split()
+            slice_index = int(message)
+            display.change_index(slice_index)
+        display.draw_layers()
+
+
+def keyboard_publisher():
+    """Keyboard input handler that publishes commands via ZMQ.
+
+    This function creates a Pygame window for keyboard input and translates keypresses
+    into ZMQ messages that control the display windows. It handles layer selection,
+    overlay toggling, year changes, and slice navigation.
+
+    Key Mappings:
+        1-9: Layer/overlay selection
+            1: Bathymetry layer
+            2: Fishing layer
+            3: Navisafe layer
+            4: Windfarms layer
+            5: Windfarms overlay
+            6: Nature tracking layer
+            7: Vessel traffic overlay
+            8: EEZ (Exclusive Economic Zone) overlay
+            9: OSPAR overlay
+        A: Animation layer (only for windfarms)
+        Q/E: Tide visualization (20th/30th timestep)
+        I/O/P: Year selection (2023/2050/2100)
+        M: Mask layer toggle
+        N/B: Cycle next/previous in active layer collection
+        LEFT/RIGHT: Navigate slice position
+
+    ZMQ Topics:
+        - maps: Layer change commands
+        - year: Year/time period changes
+        - slice: Slice position updates
+        - pygame_1/pygame_2: Instance-specific messages
+
+    Note:
+        Runs until window is closed. Uses global variables to track current layer
+        state for toggle behavior.
+    """
+    # --- ZMQ Setup ---
+    context = zmq.Context()
+    socket = context.socket(zmq.PUB)
+    socket.setsockopt(zmq.CONFLATE, 1)
+    socket.bind("tcp://*:5556")
+
+    def change_year(year):
+        socket.send_string(f"year {year}")
+
+    # Function to send layer when button pressed
+    def change_layer(text):
+        layer_type = text.split(",")[1]
+        global current_layer, current_overlay, current_tide, current_overlays
+        if text.split(",")[0] == "":
+            socket.send_string(f"maps {text}")
+            current_layer = ""
+            current_tide = ""
+        if current_layer == text or current_tide == text:
+            socket.send_string(f"maps None,{layer_type}")
+            if layer_type == "layer":
+                current_layer = ""
+            elif layer_type == "tide":
+                current_tide = ""
+        else:
+            socket.send_string(f"maps {text}")
+            if layer_type == "layer":
+                current_layer = text
+            elif layer_type == "tide":
+                current_tide = text
+            elif layer_type == "overlay" and text in current_overlays:
+                current_overlay = ""
+                current_overlays.remove(text)
+            elif layer_type == "overlay" and text not in current_overlays:
+                current_overlay = text
+                current_overlays.append(text)
+
+    waterdiepte = collections.deque(["d_T100_000", "d_T100"])
+    risico_zone = collections.deque(["risico_zone", "risico_zone_20"])
+    overviews = collections.deque(["overview", "overview_tags"])
+    overstromingen = collections.deque(
+        [
+            "d_T1000_noord",
+            "d_T1000_zuid",
+            "d_T1000_oost",
+            "d_T1000_west",
+            "d_T1000_barendrecht",
+            "d_T10_000_noord",
+            "d_T10_000_zuid",
+            "d_T10_000_oost",
+            "d_T10_000_west",
+            "d_T10_000_barendrecht",
+            "d_T100_000_1_noord",
+            "d_T100_000_1_zuid",
+            "d_T100_000_1_oost",
+            "d_T100_000_1_west",
+            "d_T100_000_1_barendrecht",
+            "d_T100_000_1_vp",
+            "d_T100_000_1_hw",
+            "d_T100_000_noord",
+            "d_T100_000_zuid",
+            "d_T100_000_oost",
+            "d_T100_000_west",
+        ]
+    )
+
+    collection_type_mapping = (
+        {layer: "overstroming" for layer in overstromingen}
+        | {layer: "waterdiepte" for layer in waterdiepte}
+        | {layer: "risico_zone" for layer in risico_zone}
+        | {layer: "overviews" for layer in overviews}
+    )
+
+    cycles = {
+        "overstroming": overstromingen,
+        "waterdiepte": waterdiepte,
+        "risico_zone": risico_zone,
+        "overviews": overviews,
+    }
+
+    def cycle_collection(cycle):
+        global current_layer, current_overlays
+
+        if len(current_overlays) > 0:
+            current_overlay = current_overlays[-1]
+        else:
+            current_overlay = ""
+
+        if (
+            current_overlay != ""
+            and current_overlay.split(",")[0] in collection_type_mapping
+        ):
+            layer = current_overlay
+        else:
+            layer = current_layer
+
+        if current_layer != "" and current_layer is not None:
+            layer_name = layer.split(",")[0]
+            layer_type = layer.split(",")[1]
+        else:
+            return
+
+        collection_type = collection_type_mapping.get(layer_name, None)
+
+        if collection_type is None:
+            return
+
+        if cycle == "next":
+            cycles[collection_type].rotate(-1)
+            next_layer = cycles[collection_type][0]
+            # gxgs.rotate(-1)
+            # next_gxg = gxgs[0]
+        elif cycle == "prev":
+            # gxgs.rotate(1)
+            # next_gxg = gxgs[0]
+            cycles[collection_type].rotate(1)
+            next_layer = cycles[collection_type][0]
+
+        layer = f"{next_layer},{layer_type}"
+
+        if current_layer in [
+            f"{collection},{layer_type}" for collection in cycles[collection_type]
+        ]:
+            if layer_type == "layer":
+                change_layer(layer)
+        elif current_overlay in [
+            f"{collection},{layer_type}" for collection in cycles[collection_type]
+        ]:
+            if layer_type == "overlay":
+                if cycle == "prev":
+                    change_layer(f"{cycles[collection_type][1]},overlay")
+                else:
+                    change_layer(f"{cycles[collection_type][-1]},overlay")
+                time.sleep(0.01)
+                change_layer(layer)
+
+    alpha = 1
+
+    def change_alpha(text, alpha):
+        alpha = alpha - 0.1
+        socket.send_string(f"maps ")
+
+    # --- Pygame Setup ---
+    pygame.init()
+    screen_width, screen_height = 400, 200
+    screen = pygame.display.set_mode((screen_width, screen_height))
+    pygame.display.set_caption("Keyboard Publisher")
+    font = pygame.font.Font(None, 36)
+    keys_held = {}  # Dictionary to track held keys
+    # --- Main Loop -
+    slice_index = 0
+    max_slices = 300
+    # max_slices = 300
+
+    R_runnig = False
+    L_running = False
+    running = True
+    while running:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_1:
+                    change_layer("bathymetry,layer")
+                elif event.key == pygame.K_2:
+                    change_layer("satellite,animation")
+                elif event.key == pygame.K_3:
+                    change_layer(f"{risico_zone[0]},layer")
+                elif event.key == pygame.K_4:
+                    change_layer("aangepast_bouwen,layer")
+                elif event.key == pygame.K_5:
+                    change_layer("bescherming,layer")
+                elif event.key == pygame.K_6:
+                    change_layer("compartiment,layer")
+                elif event.key == pygame.K_7:
+                    change_layer("schuilen,layer")
+                elif event.key == pygame.K_8:
+                    change_layer("c_management,layer")
+
+                elif event.key == pygame.K_0:
+                    change_layer(f"{overstromingen[0]},layer")
+                elif event.key == pygame.K_a:
+                    change_layer("animation,layer")
+                elif event.key == pygame.K_s:
+                    change_layer("bathymetry,layer")
+                elif event.key == pygame.K_d:
+                    change_layer("doorbraaklocaties,overlay")
+                elif event.key == pygame.K_o:
+                    change_layer(f"{overviews[0]},layer")
+                elif event.key == pygame.K_p:
+                    change_year(2100)
+                elif event.key == pygame.K_m:
+                    change_layer("mask,mask")
+                elif event.key == pygame.K_n:
+                    cycle_collection("next")
+                elif event.key == pygame.K_b:
+                    cycle_collection("prev")
+                # elif event.key == pygame.K_RIGHT:
+                #     socket.send_string("slice R")
+                # elif event.key == pygame.K_LEFT:
+                #     socket.send_string("slice L")
+                # elif event.key == pygame.K_ESCAPE:
+                #     running = False
+            # for event in pygame.event.get():
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_RIGHT and event.key not in keys_held:
+                    # slice_index = (slice_index + 1) % max_slices
+                    # socket.send_string("slice R_START")
+                    # keys_held[event.key] = pygame.time.get_ticks()
+                    R_runnig = True
+                elif event.key == pygame.K_LEFT and event.key not in keys_held:
+                    # slice_index = (slice_index - 1) % max_slices
+                    # socket.send_string("slice L_START")
+                    # keys_held[event.key] = pygame.time.get_ticks()
+                    L_running = True
+
+            if event.type == pygame.KEYUP:
+                if event.key == pygame.K_RIGHT:
+                    # socket.send_string("slice R_STOP")
+                    # keys_held.pop(event.key, None)
+                    R_runnig = False
+                elif event.key == pygame.K_LEFT:
+                    # socket.send_string("slice L_STOP")
+                    # keys_held.pop(event.key, None)
+                    L_running = False
+
+        if R_runnig:
+            slice_index = (slice_index + 1) % max_slices
+            socket.send_string(f"slice {slice_index}")
+        if L_running:
+            slice_index = (slice_index - 1) % max_slices
+            socket.send_string(f"slice {slice_index}")
+        # Check for held keys and send a continuous message
+        current_time = pygame.time.get_ticks()
+        hold_delay = 10  # milliseconds
+        if (
+            pygame.K_RIGHT in keys_held
+            and current_time - keys_held[pygame.K_RIGHT] > hold_delay
+        ):
+            socket.send_string("slice R_HOLD")
+            keys_held[pygame.K_RIGHT] = current_time
+        if (
+            pygame.K_LEFT in keys_held
+            and current_time - keys_held[pygame.K_LEFT] > hold_delay
+        ):
+            socket.send_string("slice L_HOLD")
+            keys_held[pygame.K_LEFT] = current_time
+
+        # --- Display Instructions ---
+        screen.fill((50, 50, 50))
+        text = font.render(
+            "Press 'H' for Instance 1, 'J' for Instance 2", True, (255, 255, 255)
+        )
+        screen.blit(text, (20, 80))
+        pygame.display.flip()
+
+        # Add a small delay to avoid consuming all CPU
+        time.sleep(0.01)
+
+    pygame.quit()
+    sys.exit()
+
+
+def start_thread_to_terminate_when_parent_process_dies(ppid):
+    """Start a daemon thread to monitor parent process and terminate if parent dies.
+
+    This function is used as an initializer for worker processes to ensure they
+    terminate cleanly if the parent process crashes or is killed.
+
+    Args:
+        ppid: Parent process ID to monitor.
+
+    Note:
+        The thread is started as a daemon but the monitoring logic is not implemented.
+        This is a placeholder for process lifecycle management.
+    """
+    thread = threading.Thread(daemon=True)
+    thread.start()
+
+
+def main():
+    """Main entry point for the VCL display system.
+
+    This function initializes a process pool and launches multiple display windows
+    and input handlers as separate processes. Each process runs independently and
+    communicates via ZMQ sockets.
+
+    Launched Processes:
+        - keyboard_publisher: Keyboard input handler
+        - displaymap: Main map visualization
+        - displayslice: Cross-section viewer
+
+    Returns:
+        int: Exit code (always returns 0).
+
+    Note:
+        Uses ProcessPoolExecutor with up to 10 workers. Additional processes
+        (midi_board, hand_tracker, uid_detector) can be added via executor.submit().
+    """
+    """Console script for vcl."""
+
+    executor = concurrent.futures.ProcessPoolExecutor(
+        max_workers=10,
+        initializer=start_thread_to_terminate_when_parent_process_dies,
+        initargs=(os.getpid(),),
+    )
+
+    executor.submit(keyboard_publisher)
+    executor.submit(displaymap)
+    executor.submit(displayslice)
+
+    return 0
+
+
+def midi_board(data_path):
+    """MIDI controller input handler that publishes commands via ZMQ.
+
+    This function listens for MIDI input from a connected controller and translates
+    MIDI control change messages into ZMQ commands for controlling the display windows.
+    It supports both button presses and slider/fader inputs.
+
+    Args:
+        datasets: Preprocessed dataset dictionary (not used - data is loaded internally).
+
+    MIDI Mapping:
+        Buttons (value 127):
+            1: OWF 2030 overlay
+            2: OSPAR overlay
+            23: Bathymetry layer
+            24: Navisafe layer
+            25: Fishing layer
+            26: Windfarms layer
+            27: Windfarms overlay
+            28: Nature tracking layer
+            29: Vessel traffic overlay
+            30: EEZ overlay
+            31: Mask toggle
+            44: OWF 2040 overlay
+            45/46: Animation start/stop
+            47/48: Cycle previous/next in collection
+            64: Tide visualization (20)
+            67: OWF all overlay
+
+        Sliders (0-127):
+            3: Year selection (2023/2050/2100)
+            7: Year selection (2023/2100)
+            60: Slice position
+
+    Note:
+        The function runs until the MIDI BANK button is pressed (sysex message).
+        Uses exception handling to ignore unmapped controls gracefully.
+    """
+    # import ipdb
+
+    # ipdb.set_trace()
+    # Create publishing socket for sending midi board messages to the windows
+    context = zmq.Context()
+    socket = context.socket(zmq.PUB)
+    socket.setsockopt(zmq.CONFLATE, 1)
+    socket.bind("tcp://*:5556")
+    # Number of values for the sliders on midi board (0-127)
+    n_slider_values = 128
+
+    # Update slider based on 128 possible values
+    def slider_update(value):
+        socket.send_string(f"slice {int(value)}")
+
+    years = ["2023", "2050", "2100"]
+
+    def change_year(value, years=years):
+        index = int(value * len(years) / n_slider_values)
+        year = years[index]
+        socket.send_string(f"year {year}")
+
+    # Function to send layer when button pressed
+    def change_layer(text):
+        layer_type = text.split(",")[1]
+        global current_layer, current_overlay, current_tide, current_overlays
+        if text.split(",")[0] == "":
+            socket.send_string(f"maps {text}")
+            current_layer = ""
+            current_tide = ""
+        if current_layer == text or current_tide == text:
+            socket.send_string(f"maps None,{layer_type}")
+            if layer_type == "layer":
+                current_layer = ""
+            elif layer_type == "tide":
+                current_tide = ""
+        else:
+            socket.send_string(f"maps {text}")
+            if layer_type == "layer":
+                current_layer = text
+            elif layer_type == "tide":
+                current_tide = text
+            elif layer_type == "overlay" and text in current_overlays:
+                current_overlay = ""
+                current_overlays.remove(text)
+            elif layer_type == "overlay" and text not in current_overlays:
+                current_overlay = text
+                current_overlays.append(text)
+
+    waterdiepte = collections.deque(["d_T100_000", "d_T100"])
+    risico_zone = collections.deque(["risico_zone", "risico_zone_20"])
+    overstromingen = collections.deque(
+        [
+            "d_T1000_noord",
+            "d_T1000_zuid",
+            "d_T1000_oost",
+            "d_T1000_west",
+            "d_T1000_barendrecht",
+            "d_T10_000_noord",
+            "d_T10_000_zuid",
+            "d_T10_000_oost",
+            "d_T10_000_west",
+            "d_T10_000_barendrecht",
+            "d_T100_000_1_noord",
+            "d_T100_000_1_zuid",
+            "d_T100_000_1_oost",
+            "d_T100_000_1_west",
+            "d_T100_000_1_barendrecht",
+            "d_T100_000_noord",
+            "d_T100_000_zuid",
+            "d_T100_000_oost",
+            "d_T100_000_west",
+        ]
+    )
+
+    collection_type_mapping = (
+        {layer: "overstroming" for layer in overstromingen}
+        | {layer: "waterdiepte" for layer in waterdiepte}
+        | {layer: "risico_zone" for layer in risico_zone}
+    )
+
+    cycles = {
+        "overstroming": overstromingen,
+        "waterdiepte": waterdiepte,
+        "risico_zone": risico_zone,
+    }
+
+    def cycle_collection(cycle):
+        global current_layer, current_overlays
+
+        if len(current_overlays) > 0:
+            current_overlay = current_overlays[-1]
+        else:
+            current_overlay = ""
+
+        if (
+            current_overlay != ""
+            and current_overlay.split(",")[0] in collection_type_mapping
+        ):
+            layer = current_overlay
+        else:
+            layer = current_layer
+
+        if current_layer != "" and current_layer is not None:
+            layer_name = layer.split(",")[0]
+            layer_type = layer.split(",")[1]
+        else:
+            return
+
+        collection_type = collection_type_mapping.get(layer_name, None)
+
+        if collection_type is None:
+            return
+
+        if cycle == "next":
+            cycles[collection_type].rotate(-1)
+            next_layer = cycles[collection_type][0]
+            # gxgs.rotate(-1)
+            # next_gxg = gxgs[0]
+        elif cycle == "prev":
+            # gxgs.rotate(1)
+            # next_gxg = gxgs[0]
+            cycles[collection_type].rotate(1)
+            next_layer = cycles[collection_type][0]
+
+        layer = f"{next_layer},{layer_type}"
+
+        if current_layer in [
+            f"{collection},{layer_type}" for collection in cycles[collection_type]
+        ]:
+            if layer_type == "layer":
+                change_layer(layer)
+        elif current_overlay in [
+            f"{collection},{layer_type}" for collection in cycles[collection_type]
+        ]:
+            if layer_type == "overlay":
+                if cycle == "prev":
+                    change_layer(f"{cycles[collection_type][1]},overlay")
+                else:
+                    change_layer(f"{cycles[collection_type][-1]},overlay")
+                time.sleep(0.01)
+                change_layer(layer)
+
+    # def change_overlay(text):
+    #     global current_overlay
+    #     if current_overlay
+
+    def start_stop_animation(text):
+        global current_layer
+        if text == "":
+            socket.send_string(f"maps animation,layer")
+            socket.send_string(f"maps {current_layer}")
+        else:
+            socket.send_string(f"maps {text}")
+
+    # Mapping from the midi control value to the function to update and the value to update to
+    def get_midi_mapping():
+        midi_mapping = {
+            1: {"function": change_layer, "value": f"{overstromingen[0]},layer"},
+            2: {"function": change_layer, "value": "ospar,overlay"},
+            3: {"function": change_year, "value": ["2023", "2050", "2100"]},
+            7: {"function": change_year, "value": ["2023", "2100"]},
+            23: {"function": change_layer, "value": "bathymetry,layer"},
+            24: {"function": change_layer, "value": f"{waterdiepte[0]},layer"},
+            25: {"function": change_layer, "value": f"{risico_zone[0]},layer"},
+            26: {"function": change_layer, "value": "aangepast_bouwen,layer"},
+            27: {"function": change_layer, "value": f"bescherming,layer"},
+            28: {"function": change_layer, "value": f"compartiment,layer"},
+            29: {"function": change_layer, "value": "schuilen,layer"},
+            30: {"function": change_layer, "value": "c_management,layer"},
+            31: {"function": change_layer, "value": "doorbraaklocaties,overlay"},
+            # 28: {"function": change_layer, "value": "GLG,layer"},
+            # 31: {"function": change_layer, "value": ",layer"},
+            # 31: {"function": change_layer, "value": "difference,layer"},
+            44: {"function": change_layer, "value": "owf_2040,overlay"},
+            45: {"function": start_stop_animation, "value": "animation,layer"},
+            46: {"function": start_stop_animation, "value": ""},
+            47: {"function": cycle_collection, "value": "prev"},
+            48: {"function": cycle_collection, "value": "next"},
+            60: {"function": slider_update},
+            67: {"function": change_layer, "value": "owf_all,overlay"},
+            64: {"function": change_layer, "value": "20,tide"},
+        }
+        return midi_mapping
+
+    # List of used slider control values
+    slider_keys = [3, 7, 60]
+    inport = mido.open_input()
+    for msg in inport:
+        # If BANK button is pressed, disconnect midi board (can't reconnect)
+        if msg.type == "sysex":
+            inport.close()
+            break
+        else:
+            try:
+                midi_mapping = get_midi_mapping()
+                # Send update if button is pressed
+                if msg.value == 127 and msg.control not in slider_keys:
+                    midi_mapping[msg.control]["function"](
+                        midi_mapping[msg.control]["value"]
+                    )
+                # Send update if slider value is changed
+                if msg.control in slider_keys:
+                    # Some functions have another optional value, try that first
+                    try:
+                        midi_mapping[msg.control]["function"](
+                            msg.value, midi_mapping[msg.control]["value"]
+                        )
+                    # Otherwise, function only needs slider value
+                    except:
+                        midi_mapping[msg.control]["function"](msg.value)
+            except:
+                continue
+
+
+def hand_tracker(data_path):
+    """Hand tracking module that publishes hand coordinates via ZMQ.
+
+    This function initializes the webcam-based hand tracking system using MediaPipe.
+    Detected hand positions are transformed to map coordinates based on the extent
+    and published for display on the map.
+
+    Args:
+        datasets: Preprocessed dataset dictionary (not used - data is loaded internally).
+
+    ZMQ Topics:
+        - hands: Hand coordinates in format "x,y" (map coordinates)
+
+    Note:
+        Supports tracking up to 4 hands simultaneously. The calibrate parameter
+        enables interactive calibration for mapping camera view to map extent.
+        Publishes to port 5557.
+    """
+    datasets = load_preprocessed(data_path=data_path)
+    context = zmq.Context()
+    socket = context.socket(zmq.PUB)
+    socket.setsockopt(zmq.CONFLATE, 1)
+    socket.bind("tcp://*:5557")
+
+    socket_topic = "hands"
+
+    extent = datasets[""]["extent"].bounds
+    try:
+        hand_tracking.webcam_module(
+            device_index=0,
+            extent=extent,
+            socket=socket,
+            socket_topic=socket_topic,
+            max_number_of_hands=4,
+            calibrate=True,
+        )
+    except Exception as e:
+        print(e)
+
+
+def uid_detector(data_path):
+    """Unique identifier (UID) detection module for interactive elements.
+
+    This function runs AprilTag/QR code/ArUco marker detection on webcam input
+    and publishes detected UIDs via ZMQ. The UIDs can trigger layer changes or
+    display specific information when markers are detected.
+
+    Args:
+        datasets: Preprocessed dataset dictionary (not used - data is loaded internally).
+
+    ZMQ Topics:
+        - uid: Detected unique identifier string
+        - slice: Slice position updates
+        - hands: Hand position updates
+
+    Note:
+        Uses the extent to determine the spatial context for detections.
+        Interactivity polygons from datasets define trigger regions.
+        Publishes to port 5558. Exceptions are caught and printed but don't
+        terminate the module.
+    """
+    datasets = load_preprocessed(data_path=data_path)
+    context = zmq.Context()
+    socket = context.socket(zmq.PUB)
+    socket.setsockopt(zmq.CONFLATE, 1)
+    socket.bind("tcp://*:5558")
+
+    extent = datasets[""]["extent"].bounds
+
+    try:
+        uid_detection.main(
+            socket=socket, extent=extent, datasets=datasets[""]["interactivity"]
+        )
+    except Exception as e:
+        print(e)
+
+
+if __name__ == "__main__":
+    # Alternative entry points for testing:
+    # input_file = Path(__file__).parent / "input.json"
+    # datasets = preprocess.preprocess(input_file=input_file)
+    # displaymap(datasets=datasets)
+    main()
