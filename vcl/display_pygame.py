@@ -253,6 +253,7 @@ def build_display_dataset_kwargs(datasets: dict):
         "demersal_fish_catch": {"type": "RGB", "alpha": 1.0},
         "ecotope_litoral_zones": {"type": "RGB", "alpha": 1.0},
         "eelgrass_presence": {"type": "RGB", "alpha": 1.0},
+        "wadgrid_1985": {"type": "RGB", "alpha": 1.0},
     }
 
     for layer_name, overrides in layer_overrides.items():
@@ -260,76 +261,6 @@ def build_display_dataset_kwargs(datasets: dict):
             dataset_kwargs[layer_name] = dataset_kwargs[layer_name] | overrides
 
     return dataset_kwargs
-
-
-def build_museum_keyboard_layer_map(dataset_kwargs: dict):
-    """Map number keys to the first ten non-basemap layers for local testing."""
-    keys = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
-    layers = [
-        layer
-        for layer in dataset_kwargs
-        if layer != "basemap" and layer != "bathymetry"
-    ]
-    return dict(zip(keys, layers[: len(keys)]))
-
-
-def cycle_museum_layer(layer_names, current_layer, step):
-    """Return the next or previous test layer name."""
-    if not layer_names:
-        return None
-
-    if current_layer not in layer_names:
-        return layer_names[0]
-
-    current_index = layer_names.index(current_layer)
-    next_index = (current_index + step) % len(layer_names)
-    return layer_names[next_index]
-
-
-def handle_museum_keyboard_input(event, display, keyboard_layer_map):
-    """Handle focused-window keyboard shortcuts for museum-mode testing."""
-    if event.type != pygame.KEYDOWN:
-        return False
-
-    key_to_label = {
-        pygame.K_1: "1",
-        pygame.K_2: "2",
-        pygame.K_3: "3",
-        pygame.K_4: "4",
-        pygame.K_5: "5",
-        pygame.K_6: "6",
-        pygame.K_7: "7",
-        pygame.K_8: "8",
-        pygame.K_9: "9",
-        pygame.K_0: "0",
-    }
-    if event.key in key_to_label:
-        layer_name = keyboard_layer_map.get(key_to_label[event.key])
-        if layer_name is None:
-            return False
-        display.change_layer(layer_name)
-        return True
-
-    layer_names = list(keyboard_layer_map.values())
-    if event.key == pygame.K_LEFTBRACKET:
-        next_layer = cycle_museum_layer(layer_names, display.current_layer, -1)
-        if next_layer is None:
-            return False
-        display.change_layer(next_layer)
-        return True
-
-    if event.key == pygame.K_RIGHTBRACKET:
-        next_layer = cycle_museum_layer(layer_names, display.current_layer, 1)
-        if next_layer is None:
-            return False
-        display.change_layer(next_layer)
-        return True
-
-    if event.key == pygame.K_MINUS:
-        display.change_layer(None)
-        return True
-
-    return False
 
 
 def make_listen_sockets():
@@ -451,11 +382,60 @@ def displaymap(
             "cmap": bathymetry_cmap,
             "norm": mpl.colors.Normalize(vmin=-6, vmax=40),
         },
-        "coastal_zone": {"type": "RGB", "alpha": 1.0},
-        "demersal_fish_areas": {"type": "RGB", "alpha": 1.0},
-        "demersal_fish_catch": {"type": "RGB", "alpha": 1.0},
-        "ecotope_litoral_zones": {"type": "RGB", "alpha": 1.0},
-        "eelgrass_presence": {"type": "RGB", "alpha": 1.0},
+        "coastal_zone": {"type": "RGB", "alpha": 1.0, "text": "Kustzone"},
+        "demersal_fish_areas": {
+            "type": "RGB",
+            "alpha": 1.0,
+            "text": "Demersale Visgebieden",
+        },
+        "demersal_fish_catch": {
+            "type": "RGB",
+            "alpha": 1.0,
+            "text": "Demersale Visvangst",
+        },
+        "ecotope_litoral_zones": {
+            "type": "RGB",
+            "alpha": 1.0,
+            "text": "Ecotopen zones",
+        },
+        "eelgrass_presence": {
+            "type": "RGB",
+            "alpha": 1.0,
+            "text": "Aanwezigheid Zeegras",
+        },
+        "habitat_types": {"type": "RGB", "alpha": 1.0, "text": "Habitattypen"},
+        "moulting_birds": {"type": "RGB", "alpha": 1.0, "text": "Ruiende vogels 2022"},
+        "mussels_and_oysters": {
+            "type": "RGB",
+            "alpha": 1.0,
+            "text": "Mosselen en Oesters",
+        },
+        "salt_march": {"type": "RGB", "alpha": 1.0, "text": "Zoutmoeras"},
+        "seal_count_areas": {
+            "type": "RGB",
+            "alpha": 1.0,
+            "text": "Zeehonden telgebieden",
+        },
+        "seal_counts": {"type": "RGB", "alpha": 1.0, "text": "Zeehonden tellingen"},
+        "sediment_erosion": {"type": "RGB", "alpha": 1.0, "text": "Sedimenterosie"},
+        "sovon_counting_areas": {
+            "type": "RGB",
+            "alpha": 1.0,
+            "text": "Sovon telgebieden",
+        },
+        "telling_zee_enden": {
+            "type": "RGB",
+            "alpha": 1.0,
+            "text": "Telling Zee-eenden",
+        },
+        "turbidity": {"type": "RGB", "alpha": 1.0, "text": "Zwevend stof"},
+        "wadden_boundaries": {"type": "RGB", "alpha": 1.0, "text": "Wadden grenzen"},
+        "wadgrid_1985": {"type": "RGB", "alpha": 1.0, "text": "Wadgrid 1985"},
+        "wadgrid_1991": {"type": "RGB", "alpha": 1.0, "text": "Wadgrid 1991"},
+        "wadgrid_1997": {"type": "RGB", "alpha": 1.0, "text": "Wadgrid 1997"},
+        "wadgrid_2003": {"type": "RGB", "alpha": 1.0, "text": "Wadgrid 2003"},
+        "wadgrid_2009": {"type": "RGB", "alpha": 1.0, "text": "Wadgrid 2009"},
+        "wadgrid_2015": {"type": "RGB", "alpha": 1.0, "text": "Wadgrid 2015"},
     }
     socket = sockets["maps"]
     socket_slice = sockets["slice"]
@@ -493,16 +473,6 @@ def displaymap(
     year_loop_interval = 1.0 / year_loop_fps if auto_year_loop else None
     next_year_switch = time.monotonic() + year_loop_interval if auto_year_loop else None
     current_year_index = 0
-    museum_keyboard_layer_map = build_museum_keyboard_layer_map(dataset_kwargs)
-
-    if museum_mode:
-        logger.info(
-            "Museum keyboard shortcuts enabled: %s | '[' and ']' cycle layers | '-' clears to basemap",
-            ", ".join(
-                f"{key}={value}" for key, value in museum_keyboard_layer_map.items()
-            )
-            or "no numbered layer shortcuts available",
-        )
 
     if auto_year_loop:
         display.change_year(available_years[current_year_index])
@@ -518,13 +488,6 @@ def displaymap(
     coords = None
     while True:
         try:
-            if museum_mode:
-                for event in pygame.event.get([pygame.KEYDOWN]):
-                    if handle_museum_keyboard_input(
-                        event, display, museum_keyboard_layer_map
-                    ):
-                        mark_activity()
-
             socks = dict(poller.poll(10))
             # If slider sends message, update vertical line
             if socket in socks and socks[socket] == zmq.POLLIN:
@@ -602,36 +565,43 @@ def displaymap(
 
 
 def museum_button_publisher(inactivity_timeout=120.0):
-    """Publish a fixed 5-button command set for museum kiosk usage.
+    """Publish a fixed command set for museum kiosk usage.
 
-    Mappings:
-        1: default overview
-        2: water depth
-        3: risk zone
-        4: adjusted building strategy
-        5: compartmentalisation strategy
+    Keyboard keys 1-6 (global listener, works without window focus) select a layer
+    directly. Joystick buttons use the double-press toggle.
 
     Args:
-        inactivity_timeout: Seconds before state expires and double-press toggle resets (matches displaymap inactivity_timeout).
+        inactivity_timeout: Seconds before state expires and joystick double-press toggle resets (matches displaymap inactivity_timeout).
     """
     context = zmq.Context()
     socket = context.socket(zmq.PUB)
     socket.setsockopt(zmq.CONFLATE, 1)
     socket.bind("tcp://*:5556")
 
-    joy_button_to_layer = {
-        0: "land_use,layer",
-        1: "bathymetry,layer",
-        2: "gvg,layer",
-        3: "grensvlak,layer",
-        4: "gvg_difference,layer",
-    }
+    joy_button_to_layer = {}
     keyboard_key_to_layer = {
         "1": "coastal_zone,layer",
         "2": "demersal_fish_areas,layer",
         "3": "demersal_fish_catch,layer",
         "4": "ecotope_litoral_zones,layer",
         "5": "eelgrass_presence,layer",
+        "6": "habitat_types,layer",
+        "7": "moulting_birds,layer",
+        "8": "mussels_and_oysters,layer",
+        "9": "salt_march,layer",
+        "0": "seal_count_areas,layer",
+        "q": "seal_counts,layer",
+        "w": "sediment_erosion,layer",
+        "e": "sovon_counting_areas,layer",
+        "r": "telling_zee_enden,layer",
+        "t": "turbidity,layer",
+        "y": "wadden_boundaries,layer",
+        "z": "wadgrid_1985,layer",
+        "x": "wadgrid_1991,layer",
+        "c": "wadgrid_1997,layer",
+        "v": "wadgrid_2003,layer",
+        "b": "wadgrid_2009,layer",
+        "n": "wadgrid_2015,layer",
     }
 
     last_press_times = {}
@@ -652,7 +622,7 @@ def museum_button_publisher(inactivity_timeout=120.0):
             current_layer == text or current_tide == text
         ) and time_since_last_press < inactivity_timeout:
             # Only trigger toggle if same button pressed within inactivity_timeout window (double-press feature)
-            socket.send_string(f"maps satellite,animation")
+            socket.send_string(f"maps None,layer")
             if layer_type == "layer":
                 current_layer = ""  # Clear state after toggle
             elif layer_type == "tide":
@@ -678,12 +648,22 @@ def museum_button_publisher(inactivity_timeout=120.0):
     pressed_keyboard_keys = set()
     keyboard_listener = None
 
+    def send_keyboard_layer(text):
+        """Send a keyboard layer selection without double-press toggling.
+
+        Keyboard presses are stateless so a lost message only costs a retry.
+        The shared layer state is still updated so joystick toggling stays in sync.
+        """
+        global current_layer
+        socket.send_string(f"maps {text}")
+        current_layer = text
+
     def on_press(key):
         key_char = getattr(key, "char", None)
         if key_char not in keyboard_key_to_layer or key_char in pressed_keyboard_keys:
             return
         pressed_keyboard_keys.add(key_char)
-        change_layer(keyboard_key_to_layer[key_char])
+        send_keyboard_layer(keyboard_key_to_layer[key_char])
 
     def on_release(key):
         key_char = getattr(key, "char", None)
@@ -697,12 +677,17 @@ def museum_button_publisher(inactivity_timeout=120.0):
                 on_release=on_release,
             )
             keyboard_listener.start()
+            if getattr(pynput_keyboard.Listener, "IS_TRUSTED", True) is False:
+                logger.warning(
+                    "Global keyboard listener is not trusted by the OS and will not receive key presses. "
+                    "On macOS, grant Accessibility and Input Monitoring permission to the app that launches VCL."
+                )
         except Exception as exc:
             keyboard_listener = None
             logger.warning("Global museum keyboard listener unavailable: %s", exc)
     else:
         logger.warning(
-            "pynput is not installed; use the focused map window keyboard shortcuts for museum-mode testing"
+            "pynput is not installed; keyboard input is unavailable in museum mode"
         )
 
     pygame.init()
@@ -715,7 +700,7 @@ def museum_button_publisher(inactivity_timeout=120.0):
 
     if not joysticks and keyboard_listener is None:
         logger.warning(
-            "museum_button_publisher running without joystick or global keyboard listener; use the map window keyboard shortcuts instead"
+            "museum_button_publisher running without joystick or global keyboard listener; no input is available"
         )
 
     pressed_joystick_buttons = set()

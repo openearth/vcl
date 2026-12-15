@@ -117,7 +117,7 @@ class DisplayMap(PygameWindow.PygameWindow):
         self.pan_offset = pygame.Vector2(0, 0)
         self.total_pan_offset = pygame.Vector2(0, 0)
 
-        self.bottom_text = None
+        self.bottom_text = ""
         self.hand_tracking = None
         self.target_fps = max(1, int(target_fps))
 
@@ -380,7 +380,17 @@ class DisplayMap(PygameWindow.PygameWindow):
                 True,
                 self.dataset_kwargs[self.current_layer]["text_color"],
             )
-            self.screen.blit(text_top, (self.x_pos + 10, self.y_pos + 10))
+
+            layer_text_rect = text_top.get_rect(
+                bottomright=(
+                    self.img_width + self.x_pos - 10,
+                    self.img_height + self.y_pos - 10,
+                )
+            )
+            self.screen.blit(
+                text_top,
+                layer_text_rect,
+            )
 
     def display_mask(self):
         """
