@@ -497,6 +497,8 @@ def displaymap(
                 if view_type == "tide":
                     display.init_arrowmanager(layer)
                     # display.init_arrowmanager(layer)
+                elif view_type == "layer" and layer == "None":
+                    display.clear_overlays()
                 elif view_type == "overlay":
                     display.display_overlay(layer)
                 elif view_type == "mask":
@@ -580,28 +582,28 @@ def museum_button_publisher(inactivity_timeout=120.0):
 
     joy_button_to_layer = {}
     keyboard_key_to_layer = {
-        "1": "coastal_zone,layer",
-        "2": "demersal_fish_areas,layer",
-        "3": "demersal_fish_catch,layer",
-        "4": "ecotope_litoral_zones,layer",
-        "5": "eelgrass_presence,layer",
-        "6": "habitat_types,layer",
-        "7": "moulting_birds,layer",
-        "8": "mussels_and_oysters,layer",
-        "9": "salt_march,layer",
-        "0": "seal_count_areas,layer",
-        "q": "seal_counts,layer",
-        "w": "sediment_erosion,layer",
-        "e": "sovon_counting_areas,layer",
-        "r": "telling_zee_enden,layer",
-        "t": "turbidity,layer",
-        "y": "wadden_boundaries,layer",
-        "z": "wadgrid_1985,layer",
-        "x": "wadgrid_1991,layer",
-        "c": "wadgrid_1997,layer",
-        "v": "wadgrid_2003,layer",
-        "b": "wadgrid_2009,layer",
-        "n": "wadgrid_2015,layer",
+        "1": "coastal_zone,overlay",
+        "2": "demersal_fish_areas,overlay",
+        "3": "demersal_fish_catch,overlay",
+        "4": "ecotope_litoral_zones,overlay",
+        "5": "eelgrass_presence,overlay",
+        "6": "habitat_types,overlay",
+        "7": "moulting_birds,overlay",
+        "8": "mussels_and_oysters,overlay",
+        "9": "salt_march,overlay",
+        "0": "seal_count_areas,overlay",
+        "q": "seal_counts,overlay",
+        "w": "sediment_erosion,overlay",
+        "e": "sovon_counting_areas,overlay",
+        "r": "telling_zee_enden,overlay",
+        "t": "turbidity,overlay",
+        "y": "wadden_boundaries,overlay",
+        "z": "wadgrid_1985,overlay",
+        "x": "wadgrid_1991,overlay",
+        "c": "wadgrid_1997,overlay",
+        "v": "wadgrid_2003,overlay",
+        "b": "wadgrid_2009,overlay",
+        "n": "wadgrid_2015,overlay",
         "-": "None,layer",
     }
 
